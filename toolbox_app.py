@@ -21,6 +21,7 @@ Run:
 
 from __future__ import annotations
 
+import atexit
 import json
 import logging
 import os
@@ -31,7 +32,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import tkinter
+import tkinter.font
 from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog
@@ -68,7 +71,7 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")           # colour codes in yt-dlp error
 # Small helpers (no GUI)
 # --------------------------------------------------------------------------- #
 class Store:
-    """Tiny JSON settings file: theme, last folders, last tool, history."""
+    """Tiny JSON settings file. Writes are batched so clicking around never touches the disk."""
 
     PATH = Path.home() / ".toolbox_app.json"
 
@@ -77,16 +80,32 @@ class Store:
             self.data = json.loads(self.PATH.read_text(encoding="utf-8"))
         except Exception:                          # noqa: BLE001
             self.data = {}
+        self._timer = None
+        self._lock = threading.Lock()
+        atexit.register(self.flush)
 
     def get(self, key, default=None):
         return self.data.get(key, default)
 
     def set(self, key, value):
         self.data[key] = value
-        try:
-            self.PATH.write_text(json.dumps(self.data, indent=2), encoding="utf-8")
-        except Exception:                          # noqa: BLE001
-            pass
+        with self._lock:
+            if self._timer is None:                # save once, shortly after the last change
+                self._timer = threading.Timer(0.8, self.flush)
+                self._timer.daemon = True
+                self._timer.start()
+
+    def flush(self):
+        with self._lock:
+            self._timer = None
+        for _ in range(3):
+            try:
+                self.PATH.write_text(json.dumps(self.data, indent=2), encoding="utf-8")
+                return
+            except RuntimeError:                   # dict changed mid-write: try again
+                continue
+            except Exception:                      # noqa: BLE001
+                return
 
 
 def ffmpeg_available() -> bool:
@@ -469,6 +488,90 @@ ERR_BG = ("#fdecec", "#2a1517")
 ERR_BORDER = ("#f5c2c4", "#5a2328")
 PINK = "#db2777"
 
+# Set to False if the app ever feels slow on your PC: every animation is skipped.
+ANIMATIONS = True
+
+THEMED: list = []          # custom canvas widgets that must repaint on theme change
+
+
+def col(value):
+    """Resolve a (light, dark) colour token to a single colour for the current theme."""
+    if isinstance(value, (tuple, list)):
+        return value[1] if ctk.get_appearance_mode() == "Dark" else value[0]
+    return value
+
+
+def hex_mix(a: str, b: str, t: float) -> str:
+    """Blend two #rrggbb colours (t = 0..1)."""
+    a, b = a.lstrip("#"), b.lstrip("#")
+    out = []
+    for i in (0, 2, 4):
+        x, y = int(a[i:i + 2], 16), int(b[i:i + 2], 16)
+        out.append(round(x + (y - x) * t))
+    return "#%02x%02x%02x" % tuple(out)
+
+
+def ease_out(t: float) -> float:
+    return 1 - (1 - t) ** 3
+
+
+def ease_in_out(t: float) -> float:
+    return t * t * (3 - 2 * t)
+
+
+def dpi_scale(widget) -> float:
+    """The same scale factor CustomTkinter uses, so our canvas widgets match the rest of the UI."""
+    try:
+        from customtkinter.windows.widgets.scaling.scaling_tracker import ScalingTracker
+        return max(0.5, float(ScalingTracker.get_widget_scaling(widget)))
+    except Exception:                              # noqa: BLE001
+        pass
+    try:
+        return max(1.0, widget.winfo_fpixels("1i") / 96)
+    except Exception:                              # noqa: BLE001
+        return 1.0
+
+
+def rounded_points(x1, y1, x2, y2, r):
+    return [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r, x2, y2,
+            x2 - r, y2, x1 + r, y2, x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
+
+
+class Tween:
+    """Time-based animation: fn(progress 0..1) is called for `ms` milliseconds.
+    Time-based means a slow frame drops a step instead of slowing the whole animation."""
+
+    def __init__(self, widget):
+        self.w, self.job = widget, None
+
+    def run(self, ms: int, fn, done=None, easing=ease_out):
+        self.cancel()
+        if not ANIMATIONS:                          # animations off: jump straight to the end
+            fn(1.0)
+            if done:
+                done()
+            return
+        t0 = time.perf_counter()
+
+        def step():
+            t = min(1.0, (time.perf_counter() - t0) * 1000 / ms)
+            fn(easing(t))
+            if t < 1.0:
+                self.job = self.w.after(25, step)
+            else:
+                self.job = None
+                if done:
+                    done()
+        step()
+
+    def cancel(self):
+        if self.job is not None:
+            try:
+                self.w.after_cancel(self.job)
+            except Exception:                      # noqa: BLE001
+                pass
+            self.job = None
+
 
 # --------------------------------------------------------------------------- #
 # Reusable widgets
@@ -504,71 +607,197 @@ class Segmented(ctk.CTkFrame):
 
 
 class NavTab(ctk.CTkFrame):
-    """Website-style nav item: text button with an accent underline when active."""
+    """Nav item. The sliding underline is drawn once by the App, not per tab."""
 
     def __init__(self, master, text: str, command):
         super().__init__(master, fg_color="transparent")
-        self.rowconfigure(0, weight=1)
         self.btn = ctk.CTkButton(self, text=text, command=command, height=38, corner_radius=8,
                                  fg_color="transparent", hover_color=HOVER, text_color=MUTED,
                                  font=ctk.CTkFont(size=14, weight="bold"))
-        self.btn.grid(row=0, column=0, padx=6)
-        self.underline = ctk.CTkFrame(self, height=3, corner_radius=0, fg_color="transparent")
-        self.underline.grid(row=1, column=0, sticky="ew", padx=14)
+        self.btn.pack(padx=6, pady=(12, 0))
 
     def set_active(self, active: bool):
         self.btn.configure(text_color=TEXT if active else MUTED)
-        self.underline.configure(fg_color=ACCENT if active else "transparent")
 
 
-class Tile(ctk.CTkFrame):
-    """A clickable tool card: icon, title and a one-line description."""
+class Tile(tkinter.Canvas):
+    """Tool card drawn on ONE canvas (fast hover, no stale label backgrounds),
+    with a smooth colour transition on hover / select."""
 
-    def __init__(self, master, icon: str, title: str, subtitle: str, command):
-        super().__init__(master, corner_radius=14, border_width=1,
-                         fg_color=CARD, border_color=BORDER)
-        self.command, self.active = command, False
-        self.columnconfigure(0, weight=1)
-        self.icon = ctk.CTkLabel(self, text=icon, anchor="w", text_color=TEXT,
-                                 font=ctk.CTkFont(size=22))
-        self.icon.grid(row=0, column=0, sticky="w", padx=14, pady=(12, 0))
-        self.title = ctk.CTkLabel(self, text=title, anchor="w",
-                                  font=ctk.CTkFont(size=14, weight="bold"))
-        self.title.grid(row=1, column=0, sticky="w", padx=14)
-        self.sub = ctk.CTkLabel(self, text=subtitle, anchor="w", font=ctk.CTkFont(size=12))
-        self.sub.grid(row=2, column=0, sticky="w", padx=14, pady=(0, 12))
-        for w in (self, self.icon, self.title, self.sub):
-            w.bind("<Button-1>", lambda _e: self.command())
-            w.bind("<Enter>", lambda _e: self._paint(True))
-            w.bind("<Leave>", self._leave)
-        self._paint(False)
+    def __init__(self, master, glyph: str, title: str, subtitle: str, command):
+        super().__init__(master, width=1, highlightthickness=0, bd=0, cursor="hand2")
+        self.command, self.active, self.hover = command, False, False
+        self.s = dpi_scale(self)
+        self.configure(height=round(94 * self.s))
+        self.family = ctk.CTkFont().cget("family")  # same typeface as the rest of the app
+        self._texts = {}
+        f = self._font                              # negative size = pixels
+        s = self.s
+        self.bg_item = self.create_polygon(0, 0, 1, 0, 1, 1, smooth=True, splinesteps=12, width=1)
+        self.badge = self.create_oval(14 * s, 14 * s, 44 * s, 44 * s, width=0)
+        self.glyph = self.create_text(29 * s, 29 * s, text=glyph, font=f(14, "bold"))
+        self.title = self.create_text(14 * s, 61 * s, text=title, anchor="w", font=f(13, "bold"))
+        self.sub = self.create_text(14 * s, 79 * s, text=subtitle, anchor="w", font=f(11))
+        self._texts = {self.title: (title, 13, "bold"), self.sub: (subtitle, 11, "normal")}
+        self._fit_w = 0
+        self._tween = Tween(self)
+        self.configure(bg=col(BG))
+        self._cur = self._target()
+        self._paint(self._cur)
+        self.bind("<Configure>", self._layout)
+        self.bind("<Enter>", lambda _e: self._set_hover(True))
+        self.bind("<Leave>", lambda _e: self._set_hover(False))
+        self.bind("<Button-1>", lambda _e: self.command())
+        THEMED.append(self)
 
-    def _leave(self, _e):
-        try:
-            x, y = self.winfo_pointerxy()
-            under = self.winfo_containing(x, y)
-            if under is not None and str(under).startswith(str(self)):
-                return                              # still inside this tile
-        except Exception:                          # noqa: BLE001
-            pass
-        self._paint(False)
+    def _font(self, size, weight="normal"):
+        return (self.family, -round(size * self.s), weight)
+
+    def _layout(self, event):
+        r, w, h = 12 * self.s, event.width - 1, event.height - 1
+        self.coords(self.bg_item, *rounded_points(1, 1, w, h, r))
+        if abs(event.width - self._fit_w) > 4:      # re-fit text only when the width really changed
+            self._fit_w = event.width
+            avail = event.width - 26 * self.s
+            for item, (text, size, weight) in self._texts.items():
+                while size > 8:
+                    try:
+                        px = tkinter.font.Font(root=self, font=self._font(size, weight)).measure(text)
+                    except Exception:              # noqa: BLE001
+                        break
+                    if px <= avail:
+                        break
+                    size -= 0.5
+                self.itemconfigure(item, font=self._font(size, weight))
+
+    def _target(self) -> dict:
+        if self.active:
+            return dict(fill=ACCENT, line=ACCENT, title="#ffffff", sub="#e3e5ff",
+                        badge="#8183f4", glyph="#ffffff")
+        if self.hover:
+            return dict(fill=col(HOVER), line=ACCENT, title=col(TEXT), sub=col(MUTED),
+                        badge=col(ACCENT_SOFT), glyph=ACCENT)
+        return dict(fill=col(CARD), line=col(BORDER), title=col(TEXT), sub=col(MUTED),
+                    badge=col(ACCENT_SOFT), glyph=ACCENT)
+
+    def _paint(self, c: dict):
+        self.itemconfigure(self.bg_item, fill=c["fill"], outline=c["line"])
+        self.itemconfigure(self.badge, fill=c["badge"])
+        self.itemconfigure(self.glyph, fill=c["glyph"])
+        self.itemconfigure(self.title, fill=c["title"])
+        self.itemconfigure(self.sub, fill=c["sub"])
+
+    def _go(self):
+        start, target = dict(self._cur), self._target()
+
+        def step(p):
+            self._cur = {k: hex_mix(start[k], target[k], p) for k in target}
+            self._paint(self._cur)
+        self._tween.run(150, step)
+
+    def _set_hover(self, value: bool):
+        if self.hover != value:
+            self.hover = value
+            self._go()
 
     def set_active(self, active: bool):
-        self.active = active
-        self._paint(False)
+        if self.active != active:
+            self.active = active
+            self._go()
 
-    def _paint(self, hover: bool):
-        if self.active:
-            self.configure(fg_color=ACCENT, border_color=ACCENT)
-            self.icon.configure(text_color="white")
-            self.title.configure(text_color="white")
-            self.sub.configure(text_color=("#e3e5ff", "#e3e5ff"))
+    def refresh_colors(self):
+        self._tween.cancel()
+        self.configure(bg=col(BG))
+        self._cur = self._target()
+        self._paint(self._cur)
+
+
+class ProgressBar(tkinter.Canvas):
+    """Light progress bar: eased fill for known progress, a gliding highlight for unknown."""
+
+    def __init__(self, master, bg_token=CARD):
+        super().__init__(master, width=1, highlightthickness=0, bd=0)
+        self.s = dpi_scale(self)
+        self.h = max(6, round(8 * self.s))
+        self.configure(height=self.h)
+        self.bg_token, self.color_token = bg_token, ACCENT
+        self.value = self.shown = 0.0
+        self.spinning, self._job, self._bar_w = False, None, 1
+        self._tween = Tween(self)
+        self.track = self.create_line(0, 0, 0, 0, width=self.h, capstyle="round")
+        self.fill = self.create_line(0, 0, 0, 0, width=self.h, capstyle="round", state="hidden")
+        self.bind("<Configure>", self._on_size)
+        self.refresh_colors()
+        THEMED.append(self)
+
+    def _on_size(self, e):
+        self._bar_w = max(e.width, 2 * self.h)
+        self._draw()
+
+    def _draw(self, phase: float = 0.0):
+        r, w = self.h / 2, self._bar_w
+        self.coords(self.track, r, r, max(r + 1, w - r), r)
+        if self.spinning:
+            seg = w * 0.3
+            x = -seg + (w + seg) * phase
+            x1, x2 = max(r, x), min(w - r, x + seg)
+            if x2 - x1 > 1:
+                self.coords(self.fill, x1, r, x2, r)
+                self.itemconfigure(self.fill, state="normal")
+            else:
+                self.itemconfigure(self.fill, state="hidden")
+        elif self.shown <= 0.003:
+            self.itemconfigure(self.fill, state="hidden")
         else:
-            self.configure(fg_color=HOVER if hover else CARD,
-                           border_color=ACCENT if hover else BORDER)
-            self.icon.configure(text_color=TEXT)
-            self.title.configure(text_color=TEXT)
-            self.sub.configure(text_color=MUTED)
+            self.coords(self.fill, r, r, max(r + 0.5, r + (w - 2 * r) * self.shown), r)
+            self.itemconfigure(self.fill, state="normal")
+
+    def set(self, value: float, animate: bool = True):
+        self.stop_spin()
+        self.value = max(0.0, min(1.0, value))
+        start = self.shown
+        if not animate or self.value == 0 or abs(self.value - start) < 0.01:
+            self._tween.cancel()
+            self.shown = self.value
+            return self._draw()
+
+        def step(p):
+            self.shown = start + (self.value - start) * p
+            self._draw()
+        self._tween.run(220, step)
+
+    def set_color(self, token):
+        self.color_token = token
+        self.itemconfigure(self.fill, fill=col(token))
+
+    def spin(self):
+        if self.spinning:
+            return
+        self._tween.cancel()
+        self.spinning = True
+        self._loop()
+
+    def _loop(self):
+        if not self.spinning:
+            return
+        self._draw((time.perf_counter() * 0.8) % 1.0)
+        self._job = self.after(20, self._loop)
+
+    def stop_spin(self):
+        if self.spinning:
+            self.spinning = False
+            if self._job:
+                try:
+                    self.after_cancel(self._job)
+                except Exception:                  # noqa: BLE001
+                    pass
+            self._job = None
+            self._draw()
+
+    def refresh_colors(self):
+        self.configure(bg=col(self.bg_token))
+        self.itemconfigure(self.track, fill=col(BORDER))
+        self.itemconfigure(self.fill, fill=col(self.color_token))
 
 
 # --------------------------------------------------------------------------- #
@@ -620,13 +849,19 @@ class BasePage(ctk.CTkFrame):
         self._queue.put((fn, args))
 
     def _poll_queue(self):
+        items = []
         try:
             while True:
-                fn, args = self._queue.get_nowait()
-                fn(*args)
+                items.append(self._queue.get_nowait())
         except queue.Empty:
             pass
-        self.after(100, self._poll_queue)
+        # Progress updates can arrive dozens of times per second: only the newest one matters.
+        last = max((i for i, (fn, _a) in enumerate(items) if fn == self.apply_progress), default=-1)
+        for i, (fn, args) in enumerate(items):
+            if fn == self.apply_progress and i != last:
+                continue
+            fn(*args)
+        self.after(80, self._poll_queue)
 
     # -- widget factories --
     def field_label(self, parent, row: int, text: str, columnspan: int = 2):
@@ -704,10 +939,8 @@ class BasePage(ctk.CTkFrame):
         self.open_btn.grid(row=0, column=3, padx=(10, 0))
         self.open_btn.grid_remove()
 
-        self.progress = ctk.CTkProgressBar(self.inner, height=8, corner_radius=4,
-                                           fg_color=BORDER, progress_color=ACCENT)
+        self.progress = ProgressBar(self.inner)
         self.progress.grid(row=row + 1, column=0, sticky="ew", pady=(0, 12))
-        self.progress.set(0)
         self.progress.grid_remove()
 
         self.status_box = ctk.CTkFrame(self.inner, corner_radius=12, border_width=1,
@@ -725,8 +958,9 @@ class BasePage(ctk.CTkFrame):
     def reset_footer(self):
         """Back to the idle look: no bar, no message, no result buttons."""
         self.unspin()
-        self.progress.set(0)
+        self.progress.set(0, animate=False)
         self.progress.grid_remove()
+        self._status_key = None
         self.status_box.grid_remove()
         self.open_btn.grid_remove()
         self.openfile_btn.grid_remove()
@@ -736,6 +970,9 @@ class BasePage(ctk.CTkFrame):
         self.primary_btn.configure(text=text)
 
     def set_status(self, text: str, kind: str | None = None):
+        if getattr(self, "_status_key", None) == (text, kind):
+            return                                  # nothing changed: skip the redraw
+        self._status_key = (text, kind)
         bg, border, color, icon = {
             "ok": (OK_BG, OK_BORDER, GREEN, "✓"),
             "err": (ERR_BG, ERR_BORDER, RED, "!"),
@@ -751,7 +988,8 @@ class BasePage(ctk.CTkFrame):
         self.openfile_btn.grid_remove()
         if self.cancel_btn:
             self.cancel_btn.grid()
-        self.progress.set(0)
+        self.progress.set_color(ACCENT)
+        self.progress.set(0, animate=False)
         self.progress.grid()
         self.set_status(text)
 
@@ -759,14 +997,12 @@ class BasePage(ctk.CTkFrame):
         """Animated bar for steps whose progress can't be measured."""
         if not self._spinning:
             self._spinning = True
-            self.progress.configure(mode="indeterminate")
-            self.progress.start()
+            self.progress.spin()
 
     def unspin(self):
         if self._spinning:
             self._spinning = False
-            self.progress.stop()
-            self.progress.configure(mode="determinate")
+            self.progress.stop_spin()
 
     def apply_progress(self, fraction, text):
         """fraction None = unknown (animate), otherwise 0..1."""
@@ -785,6 +1021,7 @@ class BasePage(ctk.CTkFrame):
         if self.cancel_btn:
             self.cancel_btn.grid_remove()
         if ok:
+            self.progress.set_color(GREEN)
             self.progress.set(1)
         else:
             self.progress.grid_remove()
@@ -812,28 +1049,28 @@ def _types(label, exts):
 
 
 TOOLS = [
-    dict(key="pdf2word", icon="📝", title="PDF → Word", tag="Editable .docx",
+    dict(key="pdf2word", icon="W", title="PDF → Word", tag="Editable .docx",
          action="Convert to Word", label="PDF FILE", accepts="a PDF file",
          desc="Turn a PDF into an editable Word (.docx) file. Works best with text-based PDFs.",
          exts=(".pdf",), types=PDF_TYPES),
-    dict(key="pdf2img", icon="🖼", title="PDF → Images", tag="One image per page",
+    dict(key="pdf2img", icon="▣", title="PDF → Images", tag="One image per page",
          action="Export images", label="PDF FILE", accepts="a PDF file",
          desc="Save every page of a PDF as a PNG or JPG image.",
          exts=(".pdf",), types=PDF_TYPES),
-    dict(key="pdf2txt", icon="🔤", title="PDF → Text", tag="Plain .txt file",
+    dict(key="pdf2txt", icon="T", title="PDF → Text", tag="Plain .txt file",
          action="Extract text", label="PDF FILE", accepts="a PDF file",
          desc="Pull all the text out of a PDF into a .txt file.",
          exts=(".pdf",), types=PDF_TYPES),
-    dict(key="office2pdf", icon="📄", title="Office → PDF", tag="Word, Excel, PPT",
+    dict(key="office2pdf", icon="O", title="Office → PDF", tag="Word, Excel, PPT",
          action="Convert to PDF", label="DOCUMENT", accepts="a Word, Excel, PowerPoint or text file",
          desc="Word, Excel, PowerPoint, OpenDocument, RTF or text to PDF. "
               "Needs LibreOffice (free) or Microsoft Word installed.",
          exts=OFFICE_EXTS, types=_types("Office documents", OFFICE_EXTS)),
-    dict(key="img2pdf", icon="📷", title="Images → PDF", tag="Combine pictures",
+    dict(key="img2pdf", icon="▤", title="Images → PDF", tag="Combine pictures",
          action="Create PDF", label="IMAGES (in page order)", accepts="image files",
          desc="Combine one or more images into a single PDF.",
          exts=IMG_EXTS, types=_types("Images", IMG_EXTS), multi=True, default_name="images.pdf"),
-    dict(key="merge", icon="🔗", title="Merge PDFs", tag="Join into one",
+    dict(key="merge", icon="⊕", title="Merge PDFs", tag="Join into one",
          action="Merge PDFs", label="PDF FILES (in merge order)", accepts="PDF files",
          desc="Join several PDFs into one. Use the arrows to set the order.",
          exts=(".pdf",), types=PDF_TYPES, multi=True, default_name="merged.pdf"),
@@ -841,15 +1078,15 @@ TOOLS = [
          action="Split PDF", label="PDF FILE", accepts="a PDF file",
          desc="Extract chosen pages into a new PDF, or save each page as its own file.",
          exts=(".pdf",), types=PDF_TYPES),
-    dict(key="compress", icon="📉", title="Compress PDF", tag="Make it smaller",
+    dict(key="compress", icon="⇊", title="Compress PDF", tag="Make it smaller",
          action="Compress PDF", label="PDF FILE", accepts="a PDF file",
          desc="Make a PDF smaller. Higher levels also shrink embedded images.",
          exts=(".pdf",), types=PDF_TYPES),
-    dict(key="protect", icon="🔒", title="Protect PDF", tag="Add a password",
+    dict(key="protect", icon="✱", title="Protect PDF", tag="Add a password",
          action="Protect PDF", label="PDF FILE", accepts="a PDF file",
          desc="Add a password (AES-256) so the PDF can't be opened without it.",
          exts=(".pdf",), types=PDF_TYPES),
-    dict(key="unlock", icon="🔓", title="Unlock PDF", tag="Remove password",
+    dict(key="unlock", icon="✓", title="Unlock PDF", tag="Remove password",
          action="Unlock PDF", label="PDF FILE", accepts="a PDF file",
          desc="Remove the password from a PDF you have the password for.",
          exts=(".pdf",), types=PDF_TYPES),
@@ -895,6 +1132,7 @@ class DocumentsPage(BasePage):
         self.pw2_var = ctk.StringVar()
         self.show_pw_var = ctk.BooleanVar(value=False)
         self.pw_entries: list[ctk.CTkEntry] = []
+        self._ready = False
 
         self._build_picker()
         self._build_inputs()
@@ -959,6 +1197,7 @@ class DocumentsPage(BasePage):
         self.file_info = ctk.CTkLabel(self.single_box, text="", anchor="w", justify="left",
                                       wraplength=CONTENT_W - 80, text_color=MUTED)
         self.file_info.grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        self.file_info.grid_remove()                # only takes space when it has something to say
         self.hint_btn = self.link_button(self.single_box, "", lambda: None)
         self.hint_btn.grid(row=3, column=0, columnspan=2, sticky="w")
         self.hint_btn.grid_remove()
@@ -1015,7 +1254,7 @@ class DocumentsPage(BasePage):
 
         f = new_opt("split")
         f.columnconfigure(0, weight=1)
-        self.pages_label = self.field_label(f, 0, "PAGES TO EXTRACT  ·  leave empty for all pages")
+        self.pages_label = self.field_label(f, 0, "PAGES TO EXTRACT  ·  e.g. 1-3, 5, 8-   (empty = all pages)")
         self.make_entry(f, self.pages_var, "e.g.  1-3, 5, 8-").grid(row=1, column=0, sticky="ew")
         self.make_check(f, "Save every selected page as a separate PDF", self.separate_var
                         ).grid(row=2, column=0, sticky="w", pady=(12, 18))
@@ -1053,37 +1292,49 @@ class DocumentsPage(BasePage):
 
     # ---------------- tool selection ---------------- #
     def select_tool(self, key: str):
-        tool = TOOL_BY_KEY[key]
-        self.tool = tool
+        """Switch tool, touching only the widgets that actually change (keeps it smooth)."""
+        if self._ready and key == self.tool["key"]:
+            return
+        prev, tool = self.tool, TOOL_BY_KEY[key]
+        first, self.tool = not self._ready, tool
         self.app.store.set("last_tool", key)
 
-        for k, tile in self.tiles.items():
+        for k, tile in self.tiles.items():          # Tile.set_active ignores unchanged ones
             tile.set_active(k == key)
-        self.desc_title.configure(text=f"{tool['icon']}  {tool['title']}")
+        self.desc_title.configure(text=tool["title"])
         self.desc_label.configure(text=tool["desc"])
         self.set_primary_text(tool["action"])
 
         if tool.get("multi"):
-            self.single_box.grid_remove()
-            self.multi_box.grid()
+            if first or not prev.get("multi"):
+                self.single_box.grid_remove()
+                self.multi_box.grid()
             self.files = [f for f in self.files if f.suffix.lower() in tool["exts"]]
             self.outname_var.set(tool["default_name"])
             self._render_files()
         else:
-            self.multi_box.grid_remove()
-            self.single_box.grid()
+            if first or prev.get("multi"):
+                self.multi_box.grid_remove()
+                self.single_box.grid()
             self.single_label.configure(text=tool["label"])
             self._update_file_info()
 
-        for name, frame in self.opts.items():
-            frame.grid() if name == key else frame.grid_remove()
-        # Tk keeps a container's old size once all its children are hidden, so reset it
-        # (children still decide the size whenever one is visible).
-        self.opt_container.configure(height=1)
-        self._on_level(self.level_var.get())
-        self.pw_var.set("")
-        self.pw2_var.set("")
+        # Options: hide the old panel, show the new one. With no panel, hide the whole
+        # container so it takes no space (no height hacks needed).
+        if prev["key"] in self.opts and not first:
+            self.opts[prev["key"]].grid_remove()
+        if key in self.opts:
+            self.opts[key].grid()
+            self.opt_container.grid()
+        else:
+            self.opt_container.grid_remove()
+        if key == "compress":
+            self._on_level(self.level_var.get())
+        if key in ("protect", "unlock") or prev["key"] in ("protect", "unlock"):
+            self.pw_var.set("")
+            self.pw2_var.set("")
         self.reset_footer()
+        self._ready = True
 
     def _on_level(self, value):
         self.level_hint.configure(text=LEVEL_HINTS.get(value, ""))
@@ -1098,6 +1349,13 @@ class DocumentsPage(BasePage):
             self.after_cancel(self._info_job)
         self._info_job = self.after(250, self._update_file_info)
 
+    def _show_info(self, text: str = "", text_color=MUTED):
+        if text:
+            self.file_info.configure(text=text, text_color=text_color)
+            self.file_info.grid()
+        else:
+            self.file_info.grid_remove()
+
     def _update_file_info(self):
         self._info_job = None
         self.hint_btn.grid_remove()
@@ -1105,43 +1363,47 @@ class DocumentsPage(BasePage):
             return
         text = clean_path(self.single_var.get())
         if not text:
-            self.file_info.configure(text="", text_color=MUTED)
+            self._show_info(text="", text_color=MUTED)
             return
         path = Path(text)
         if not path.is_file():
-            self.file_info.configure(text="File not found. Check the path or use Browse.", text_color=RED)
+            self._show_info(text="File not found. Check the path or use Browse.", text_color=RED)
             return
         ext = path.suffix.lower()
         if ext not in self.tool["exts"]:
-            self.file_info.configure(
+            self._show_info(
                 text=f"'{path.name}' is a {ext.lstrip('.').upper() or 'unknown'} file, "
                      f"but {self.tool['title']} needs {self.tool['accepts']}.", text_color=RED)
             better = [t for t in TOOLS if ext in t["exts"]] if ext != ".pdf" else []
             if better:
                 t = better[0]
-                self.hint_btn.configure(text=f"Switch to {t['icon']} {t['title']} →",
+                self.hint_btn.configure(text=f"Switch to {t['title']} →",
                                         command=lambda k=t["key"]: self.select_tool(k))
                 self.hint_btn.grid()
             return
-        details = [fmt_size(path.stat().st_size)]
-        pages = None
-        if ext == ".pdf":
-            try:
-                fitz = import_pymupdf()
-                doc = fitz.open(str(path))
-                if doc.needs_pass:
-                    details.append("password-protected")
-                else:
-                    pages = doc.page_count
-                    details.append(f"{pages} page{'s' if pages != 1 else ''}")
-                doc.close()
-            except Exception:                      # noqa: BLE001
-                pass
-        self.file_info.configure(text=f"✓  {path.name}   ·   " + "   ·   ".join(details),
-                                 text_color=GREEN)
+        size = fmt_size(path.stat().st_size)
+        self._show_info(text=f"✓  {path.name}   ·   {size}", text_color=GREEN)
+        if ext == ".pdf":                           # count pages off the UI thread (big PDFs are slow)
+            threading.Thread(target=self._count_pages, args=(path, size), daemon=True).start()
+
+    def _count_pages(self, path: Path, size: str):
+        try:
+            fitz = import_pymupdf()
+            doc = fitz.open(str(path))
+            locked, pages = doc.needs_pass, (None if doc.needs_pass else doc.page_count)
+            doc.close()
+        except Exception:                          # noqa: BLE001
+            return
+        self.ui(self._apply_pages, path, size, pages, locked)
+
+    def _apply_pages(self, path: Path, size: str, pages, locked: bool):
+        current = clean_path(self.single_var.get())
+        if self.tool.get("multi") or not current or Path(current) != path:
+            return                                  # the user picked something else meanwhile
+        extra = "password-protected" if locked else f"{pages} page{'s' if pages != 1 else ''}"
+        self._show_info(text=f"✓  {path.name}   ·   {size}   ·   {extra}", text_color=GREEN)
         if self.tool["key"] == "split" and pages:
-            self.pages_label.configure(text=f"PAGES TO EXTRACT  ·  this PDF has {pages} pages, "
-                                            f"leave empty for all")
+            self.pages_label.configure(text=f"PAGES TO EXTRACT  ·  this PDF has {pages} pages.  e.g. 1-3, 5, 8-   (empty = all)")
 
     # ---------------- file pickers ---------------- #
     def _browse_single(self):
@@ -1306,7 +1568,7 @@ def fetch_bytes(url: str, timeout: int = 8) -> bytes | None:
 
 class MediaPage(BasePage):
     KIND = "Media"
-    VIDEO, AUDIO = "🎬  Video (MP4)", "🎵  Audio only"
+    VIDEO, AUDIO = "Video (MP4)", "Audio only"
     DEFAULT_VIDEO_QUALITIES = ["Best available", "2160p · 4K", "1440p · 2K", "1080p · Full HD",
                                "720p · HD", "480p", "360p", "240p"]
     QUALITY_NAMES = {2160: "2160p · 4K", 1440: "1440p · 2K", 1080: "1080p · Full HD", 720: "720p · HD"}
@@ -1328,6 +1590,10 @@ class MediaPage(BasePage):
         self._yt = None
         self._checked_url = ""
         self._thumb_ref = None
+        self._is_list = False
+        self._preview_on = False
+        self._custom_q = False
+        self._last_emit = 0.0
 
         self._build_banner()
         self._build_form()
@@ -1350,7 +1616,7 @@ class MediaPage(BasePage):
         inner = self.inner
 
         # Row 0-1: link
-        self.field_label(inner, 0, "VIDEO OR PLAYLIST LINK")
+        self.field_label(inner, 0, "VIDEO OR PLAYLIST LINK  ·  paste it below (https://...)")
         row = ctk.CTkFrame(inner, fg_color="transparent")
         row.grid(row=1, column=0, sticky="ew")
         row.columnconfigure(0, weight=1)
@@ -1424,16 +1690,22 @@ class MediaPage(BasePage):
     def _on_url_changed(self):
         url = self.url_var.get().strip()
         is_list = is_valid_url(url) and looks_like_playlist(url)
-        if is_list:
-            self.playlist_check.grid()
-            if "/playlist" in urlparse(url).path:
-                self.playlist_var.set(True)
-        else:
-            self.playlist_check.grid_remove()
-            self.playlist_var.set(False)
+        if is_list != self._is_list:                # only touch the layout when something changed
+            self._is_list = is_list
+            if is_list:
+                self.playlist_check.grid()
+                if "/playlist" in urlparse(url).path:
+                    self.playlist_var.set(True)
+            else:
+                self.playlist_check.grid_remove()
+                self.playlist_var.set(False)
         if url != self._checked_url:                # link edited -> old preview is stale
-            self.preview.grid_remove()
-            self.vq_menu.configure(values=self.DEFAULT_VIDEO_QUALITIES)
+            if self._preview_on:
+                self.preview.grid_remove()
+                self._preview_on = False
+            if self._custom_q:
+                self.vq_menu.configure(values=self.DEFAULT_VIDEO_QUALITIES)
+                self._custom_q = False
 
     def _on_mode(self, value):
         video = value == self.VIDEO
@@ -1450,16 +1722,14 @@ class MediaPage(BasePage):
 
     def _show_preview(self, text: str, color=TEXT, image=None, icon="▶"):
         self.info_label.configure(text=text, text_color=color)
-        # Rebuild the thumbnail label each time: CTkLabel can't reliably clear an image.
-        self.thumb.destroy()
-        self._thumb_ref = image
         if image is not None:
-            self.thumb = ctk.CTkLabel(self.preview, text="", image=image, width=128, height=72)
+            self._thumb_ref = image
+            self.thumb.configure(image=image, text="")
         else:
-            self.thumb = ctk.CTkLabel(self.preview, text=icon, width=128, height=72, corner_radius=8,
-                                      fg_color=BORDER, text_color=MUTED, font=ctk.CTkFont(size=24))
-        self.thumb.grid(row=0, column=0, padx=14, pady=14)
+            self._thumb_ref = None
+            self.thumb.configure(image=None, text=icon)
         self.preview.grid()
+        self._preview_on = True
 
     # ---------------- link check ---------------- #
     def _check(self):
@@ -1514,7 +1784,7 @@ class MediaPage(BasePage):
         if info.get("_type") == "playlist":
             count = len(info.get("entries") or [])
             self.playlist_check.configure(text=f"Download the whole playlist  ({count} videos)")
-            return self._show_preview(f"{title}\nPlaylist  ·  {count} videos", icon="🎞")
+            return self._show_preview(f"{title}\nPlaylist  ·  {count} videos", icon="☰")
         who = info.get("uploader") or info.get("channel") or ""
         dur = fmt_duration(info.get("duration"))
         meta = "  ·  ".join(x for x in (who, dur) if x)
@@ -1525,6 +1795,7 @@ class MediaPage(BasePage):
             self.vq_menu.configure(values=["Best available"] +
                                    [self.QUALITY_NAMES.get(h, f"{h}p") for h in heights])
             self.vq_var.set("Best available")
+            self._custom_q = True
 
     # ---------------- download ---------------- #
     def _start(self):
@@ -1569,6 +1840,10 @@ class MediaPage(BasePage):
         kind = "video" if info.get("vcodec") not in (None, "none") else "audio"
 
         if d.get("status") == "downloading":
+            now = time.monotonic()
+            if now - self._last_emit < 0.15:        # the UI only needs ~6 updates a second
+                return
+            self._last_emit = now
             total = d.get("total_bytes") or d.get("total_bytes_estimate")
             if total:
                 frac = d.get("downloaded_bytes", 0) / total
@@ -1664,6 +1939,7 @@ class HistoryPage(BasePage):
         self.refresh()
 
     def refresh(self, *_):
+        self.app.history_dirty = False
         for child in self.list_frame.winfo_children():
             child.destroy()
         items = self.app.store.get("history", [])
@@ -1677,7 +1953,7 @@ class HistoryPage(BasePage):
             ctk.CTkLabel(empty, text="Nothing here yet.\nFinished conversions and downloads will show up here.",
                          text_color=MUTED, justify="center").pack(pady=28)
             return
-        for i, item in enumerate(items[:40]):
+        for i, item in enumerate(items[:25]):
             row = ctk.CTkFrame(self.list_frame, fg_color=INPUT, corner_radius=12)
             row.grid(row=i, column=0, sticky="ew", pady=4)
             row.columnconfigure(1, weight=1)
@@ -1711,6 +1987,8 @@ class HistoryPage(BasePage):
 # Main window
 # --------------------------------------------------------------------------- #
 class App(ctk.CTk):
+    PAGE_CLASSES = {"docs": DocumentsPage, "media": MediaPage, "history": HistoryPage}
+
     def __init__(self):
         self.store = Store()
         dark = self.store.get("theme", "dark") != "light"
@@ -1720,23 +1998,30 @@ class App(ctk.CTk):
         self.geometry("1100x860")
         self.minsize(960, 680)
         self.configure(fg_color=BG)
+        self.history_dirty = True
+        self.pages: dict[str, BasePage] = {}
+        self.current: str | None = None
+        self._page_tween = Tween(self)
+        self._line_tween = Tween(self)
 
         self.columnconfigure(0, weight=1)
         self.rowconfigure(2, weight=1)
         self._build_navbar(dark)
         ctk.CTkFrame(self, height=1, corner_radius=0, fg_color=BORDER).grid(row=1, column=0, sticky="ew")
 
-        container = ctk.CTkFrame(self, fg_color="transparent")
-        container.grid(row=2, column=0, sticky="nsew")
-        container.columnconfigure(0, weight=1)
-        container.rowconfigure(0, weight=1)
+        self.container = ctk.CTkFrame(self, fg_color="transparent")
+        self.container.grid(row=2, column=0, sticky="nsew")
 
-        self.pages = {
-            "docs": DocumentsPage(container, self),
-            "media": MediaPage(container, self),
-            "history": HistoryPage(container, self),
-        }
-        self.show_page(self.store.get("last_page", "docs") if self.store.get("last_page") in self.pages else "docs")
+        start = self.store.get("last_page")
+        self.show_page(start if start in self.PAGE_CLASSES else "docs", animate=False)
+        # Build the other pages a moment later so start-up is quick and clicks stay smooth.
+        for delay, key in ((700, "media"), (1300, "history")):
+            self.after(delay, lambda k=key: self.get_page(k))
+
+    def get_page(self, key: str):
+        if key not in self.pages:
+            self.pages[key] = self.PAGE_CLASSES[key](self.container, self)
+        return self.pages[key]
 
     def _build_navbar(self, dark: bool):
         nav = ctk.CTkFrame(self, height=66, corner_radius=0, fg_color=NAV_BG)
@@ -1752,14 +2037,16 @@ class App(ctk.CTk):
         ctk.CTkLabel(brand, text="Toolbox", text_color=TEXT,
                      font=ctk.CTkFont(size=19, weight="bold")).pack(side="left", padx=(10, 0))
 
-        tabs = ctk.CTkFrame(nav, fg_color="transparent")
-        tabs.grid(row=0, column=1, sticky="ns")
+        self.tabs_frame = ctk.CTkFrame(nav, fg_color="transparent")
+        self.tabs_frame.grid(row=0, column=1, sticky="ns")
         self.tabs = {}
-        for key, label in (("docs", "📄  Documents"), ("media", "⬇  Media Downloader"),
-                           ("history", "🕘  History")):
-            tab = NavTab(tabs, label, command=lambda k=key: self.show_page(k))
+        for key, label in (("docs", "Documents"), ("media", "Media Downloader"), ("history", "History")):
+            tab = NavTab(self.tabs_frame, label, command=lambda k=key: self.show_page(k))
             tab.pack(side="left", fill="y", padx=2)
             self.tabs[key] = tab
+        # One underline that glides between tabs (a plain Frame: cheapest thing to move)
+        self.underline = tkinter.Frame(self.tabs_frame, height=3, bg=ACCENT)
+        self._line_x, self._line_w = 0.0, 0.0
 
         self.theme_switch = ctk.CTkSwitch(nav, text="Dark mode", text_color=MUTED,
                                           progress_color=ACCENT, command=self._toggle_theme)
@@ -1772,27 +2059,50 @@ class App(ctk.CTk):
     def _toggle_theme(self):
         dark = bool(self.theme_switch.get())
         ctk.set_appearance_mode("Dark" if dark else "Light")
+        for w in THEMED:                            # repaint our canvas-drawn widgets
+            w.refresh_colors()
         self.store.set("theme", "dark" if dark else "light")
 
-    def show_page(self, key: str):
-        for k, page in self.pages.items():
-            if k == key:
-                page.grid(row=0, column=0, sticky="nsew")
-            else:
-                page.grid_remove()
+    def _move_underline(self, key: str, animate: bool = True):
+        tab = self.tabs[key]
+        self.update_idletasks()
+        x, w = tab.winfo_x() + 14, max(10, tab.winfo_width() - 28)
+        if w <= 10 and tab.winfo_width() <= 1:     # window not laid out yet: try again shortly
+            return self.after(60, lambda: self._move_underline(key, animate))
+        x0, w0 = self._line_x, self._line_w
+
+        def place(px, pw):
+            self._line_x, self._line_w = px, pw
+            self.underline.place(x=round(px), rely=1.0, y=-3, width=round(pw), height=3)
+        if not animate or w0 <= 0:
+            return place(x, w)
+        self._line_tween.run(230, lambda p: place(x0 + (x - x0) * p, w0 + (w - w0) * p),
+                             easing=ease_in_out)
+
+    def show_page(self, key: str, animate: bool = True):
+        if key == self.current:
+            return
+        page = self.get_page(key)
+        for k, p in self.pages.items():
+            if k != key:
+                p.place_forget()
         for k, tab in self.tabs.items():
             tab.set_active(k == key)
+        self._move_underline(key, animate and self.current is not None)
+        self.current = key
         self.store.set("last_page", key)
-        if key == "history":
-            self.pages["history"].refresh()
+        if key == "history" and self.history_dirty:
+            page.refresh()
+        # No slide animation: moving a whole page makes Windows repaint every widget in it.
+        page.place(x=0, y=0, relwidth=1, relheight=1)
 
     def record(self, kind: str, title: str, folder):
-        """Add a finished job to the history list."""
+        """Add a finished job to the history list (the History page redraws when next opened)."""
         items = self.store.get("history", [])
         items.insert(0, {"kind": kind, "title": title, "folder": str(folder),
                          "time": datetime.now().isoformat(timespec="seconds")})
         self.store.set("history", items[:50])
-        self.pages["history"].refresh()
+        self.history_dirty = True
 
 
 if __name__ == "__main__":
