@@ -1,5 +1,5 @@
 """
-Toolbox Pro - Document Tools + Media Downloader + History
+Toolbox - Document Tools + Media Downloader + History
 =========================================================
 Modern desktop app (CustomTkinter) with a top navigation bar and three pages:
 
@@ -16,7 +16,7 @@ Optional (Office -> PDF):
     LibreOffice (free)  OR  Microsoft Word + `pip install docx2pdf` (.docx only)
 
 Run:
-    python toolbox_app_pro.py
+    python toolbox_app.py
 """
 
 from __future__ import annotations
@@ -460,6 +460,17 @@ class DocOps:
 
 
 # --------------------------------------------------------------------------- #
+# Extra design tokens used by the redesigned UI
+# --------------------------------------------------------------------------- #
+ACCENT_SOFT = ("#eef0ff", "#1c2040")
+OK_BG = ("#e8f7ef", "#12261c")
+OK_BORDER = ("#b8e6cc", "#1f4a34")
+ERR_BG = ("#fdecec", "#2a1517")
+ERR_BORDER = ("#f5c2c4", "#5a2328")
+PINK = "#db2777"
+
+
+# --------------------------------------------------------------------------- #
 # Reusable widgets
 # --------------------------------------------------------------------------- #
 class Segmented(ctk.CTkFrame):
@@ -510,6 +521,56 @@ class NavTab(ctk.CTkFrame):
         self.underline.configure(fg_color=ACCENT if active else "transparent")
 
 
+class Tile(ctk.CTkFrame):
+    """A clickable tool card: icon, title and a one-line description."""
+
+    def __init__(self, master, icon: str, title: str, subtitle: str, command):
+        super().__init__(master, corner_radius=14, border_width=1,
+                         fg_color=CARD, border_color=BORDER)
+        self.command, self.active = command, False
+        self.columnconfigure(0, weight=1)
+        self.icon = ctk.CTkLabel(self, text=icon, anchor="w", text_color=TEXT,
+                                 font=ctk.CTkFont(size=22))
+        self.icon.grid(row=0, column=0, sticky="w", padx=14, pady=(12, 0))
+        self.title = ctk.CTkLabel(self, text=title, anchor="w",
+                                  font=ctk.CTkFont(size=14, weight="bold"))
+        self.title.grid(row=1, column=0, sticky="w", padx=14)
+        self.sub = ctk.CTkLabel(self, text=subtitle, anchor="w", font=ctk.CTkFont(size=12))
+        self.sub.grid(row=2, column=0, sticky="w", padx=14, pady=(0, 12))
+        for w in (self, self.icon, self.title, self.sub):
+            w.bind("<Button-1>", lambda _e: self.command())
+            w.bind("<Enter>", lambda _e: self._paint(True))
+            w.bind("<Leave>", self._leave)
+        self._paint(False)
+
+    def _leave(self, _e):
+        try:
+            x, y = self.winfo_pointerxy()
+            under = self.winfo_containing(x, y)
+            if under is not None and str(under).startswith(str(self)):
+                return                              # still inside this tile
+        except Exception:                          # noqa: BLE001
+            pass
+        self._paint(False)
+
+    def set_active(self, active: bool):
+        self.active = active
+        self._paint(False)
+
+    def _paint(self, hover: bool):
+        if self.active:
+            self.configure(fg_color=ACCENT, border_color=ACCENT)
+            self.icon.configure(text_color="white")
+            self.title.configure(text_color="white")
+            self.sub.configure(text_color=("#e3e5ff", "#e3e5ff"))
+        else:
+            self.configure(fg_color=HOVER if hover else CARD,
+                           border_color=ACCENT if hover else BORDER)
+            self.icon.configure(text_color=TEXT)
+            self.title.configure(text_color=TEXT)
+            self.sub.configure(text_color=MUTED)
+
+
 # --------------------------------------------------------------------------- #
 # Base page: scrollable body, header, card, footer, thread-safe UI updates
 # --------------------------------------------------------------------------- #
@@ -521,7 +582,9 @@ class BasePage(ctk.CTkFrame):
         self.app = app
         self._queue: queue.Queue = queue.Queue()
         self._spinning = False
+        self._primary_text = ""
         self.result_dir = ""
+        self.result_path = ""
         self.rowconfigure(0, weight=1)
         self.columnconfigure(0, weight=1)
 
@@ -567,9 +630,10 @@ class BasePage(ctk.CTkFrame):
 
     # -- widget factories --
     def field_label(self, parent, row: int, text: str, columnspan: int = 2):
-        ctk.CTkLabel(parent, text=text, text_color=MUTED, anchor="w",
-                     font=ctk.CTkFont(size=13, weight="bold")
-                     ).grid(row=row, column=0, columnspan=columnspan, sticky="w", pady=(0, 6))
+        label = ctk.CTkLabel(parent, text=text, text_color=MUTED, anchor="w",
+                             font=ctk.CTkFont(size=13, weight="bold"))
+        label.grid(row=row, column=0, columnspan=columnspan, sticky="w", pady=(0, 6))
+        return label
 
     def make_entry(self, parent, var, placeholder: str = "", show: str | None = None, width: int = 140):
         return ctk.CTkEntry(parent, textvariable=var, width=width, height=44, corner_radius=10,
@@ -581,6 +645,11 @@ class BasePage(ctk.CTkFrame):
                              fg_color="transparent", border_width=1, border_color=BORDER,
                              text_color=TEXT, hover_color=HOVER, command=command)
 
+    def link_button(self, parent, text, command):
+        return ctk.CTkButton(parent, text=text, height=28, width=10, corner_radius=8, anchor="w",
+                             fg_color="transparent", hover_color=HOVER, text_color=ACCENT,
+                             font=ctk.CTkFont(size=13, weight="bold"), command=command)
+
     def make_menu(self, parent, var, values, command=None, width=190):
         return ctk.CTkOptionMenu(parent, variable=var, values=values, command=command,
                                  width=width, height=40, corner_radius=10,
@@ -588,8 +657,8 @@ class BasePage(ctk.CTkFrame):
                                  text_color=TEXT, dropdown_fg_color=CARD,
                                  dropdown_text_color=TEXT, dropdown_hover_color=HOVER)
 
-    def make_check(self, parent, text, var):
-        return ctk.CTkCheckBox(parent, text=text, variable=var, text_color=TEXT,
+    def make_check(self, parent, text, var, command=None):
+        return ctk.CTkCheckBox(parent, text=text, variable=var, text_color=TEXT, command=command,
                                fg_color=ACCENT, hover_color=ACCENT_HOVER, border_color=MUTED)
 
     def stack(self, parent, label: str, column: int):
@@ -607,47 +676,83 @@ class BasePage(ctk.CTkFrame):
         self.secondary_button(box, "Browse", command).grid(row=1, column=1)
         return box
 
-    # -- footer: action button(s), progress bar, status text --
+    # -- footer: action button(s), progress bar, status message --
     def build_footer(self, row: int, primary_text: str, primary_cmd, cancel_cmd=None):
         actions = ctk.CTkFrame(self.inner, fg_color="transparent")
-        actions.grid(row=row, column=0, sticky="w", pady=(6, 18))
+        actions.grid(row=row, column=0, sticky="w", pady=(6, 16))
+        self._primary_text = primary_text
 
         self.primary_btn = ctk.CTkButton(
-            actions, text=primary_text, height=46, width=200, corner_radius=12,
+            actions, text=primary_text, height=50, width=220, corner_radius=12,
             fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color="white",
-            font=ctk.CTkFont(size=15, weight="bold"), command=primary_cmd)
+            font=ctk.CTkFont(size=16, weight="bold"), command=primary_cmd)
         self.primary_btn.grid(row=0, column=0)
 
         self.cancel_btn = None
         if cancel_cmd:
-            self.cancel_btn = self.secondary_button(actions, "Cancel", cancel_cmd, width=110, height=46)
+            self.cancel_btn = self.secondary_button(actions, "Cancel", cancel_cmd, width=110, height=50)
             self.cancel_btn.grid(row=0, column=1, padx=(10, 0))
             self.cancel_btn.grid_remove()
 
+        self.openfile_btn = self.secondary_button(
+            actions, "Open file", lambda: open_path(self.result_path), width=110, height=50)
+        self.openfile_btn.grid(row=0, column=2, padx=(10, 0))
+        self.openfile_btn.grid_remove()
+
         self.open_btn = self.secondary_button(
-            actions, "Open folder", lambda: open_path(self.result_dir), width=130, height=46)
-        self.open_btn.grid(row=0, column=2, padx=(10, 0))
+            actions, "Open folder", lambda: open_path(self.result_dir), width=130, height=50)
+        self.open_btn.grid(row=0, column=3, padx=(10, 0))
         self.open_btn.grid_remove()
 
         self.progress = ctk.CTkProgressBar(self.inner, height=8, corner_radius=4,
                                            fg_color=BORDER, progress_color=ACCENT)
-        self.progress.grid(row=row + 1, column=0, sticky="ew", pady=(0, 10))
+        self.progress.grid(row=row + 1, column=0, sticky="ew", pady=(0, 12))
         self.progress.set(0)
+        self.progress.grid_remove()
 
-        self.status_label = ctk.CTkLabel(self.inner, text="Ready.", text_color=MUTED, anchor="w",
-                                         justify="left", wraplength=CONTENT_W - 120)
-        self.status_label.grid(row=row + 2, column=0, sticky="w")
+        self.status_box = ctk.CTkFrame(self.inner, corner_radius=12, border_width=1,
+                                       fg_color=INPUT, border_color=BORDER)
+        self.status_box.grid(row=row + 2, column=0, sticky="ew")
+        self.status_box.columnconfigure(1, weight=1)
+        self.status_icon = ctk.CTkLabel(self.status_box, text="", width=26, text_color=MUTED,
+                                        font=ctk.CTkFont(size=16, weight="bold"))
+        self.status_icon.grid(row=0, column=0, sticky="n", padx=(14, 2), pady=12)
+        self.status_label = ctk.CTkLabel(self.status_box, text="", text_color=TEXT, anchor="w",
+                                         justify="left", wraplength=CONTENT_W - 170)
+        self.status_label.grid(row=0, column=1, sticky="w", padx=(0, 14), pady=12)
+        self.status_box.grid_remove()
+
+    def reset_footer(self):
+        """Back to the idle look: no bar, no message, no result buttons."""
+        self.unspin()
+        self.progress.set(0)
+        self.progress.grid_remove()
+        self.status_box.grid_remove()
+        self.open_btn.grid_remove()
+        self.openfile_btn.grid_remove()
+
+    def set_primary_text(self, text: str):
+        self._primary_text = text
+        self.primary_btn.configure(text=text)
 
     def set_status(self, text: str, kind: str | None = None):
-        color = {"ok": GREEN, "err": RED}.get(kind, MUTED)
-        self.status_label.configure(text=text, text_color=color)
+        bg, border, color, icon = {
+            "ok": (OK_BG, OK_BORDER, GREEN, "✓"),
+            "err": (ERR_BG, ERR_BORDER, RED, "!"),
+        }.get(kind, (INPUT, BORDER, MUTED, "●"))
+        self.status_box.configure(fg_color=bg, border_color=border)
+        self.status_icon.configure(text=icon, text_color=color)
+        self.status_label.configure(text=text)
+        self.status_box.grid()
 
     def begin_busy(self, text: str):
-        self.primary_btn.configure(state="disabled")
+        self.primary_btn.configure(state="disabled", text="Working...")
         self.open_btn.grid_remove()
+        self.openfile_btn.grid_remove()
         if self.cancel_btn:
             self.cancel_btn.grid()
         self.progress.set(0)
+        self.progress.grid()
         self.set_status(text)
 
     def spin(self):
@@ -676,15 +781,21 @@ class BasePage(ctk.CTkFrame):
     def finish(self, ok: bool, message: str, result: Path | None = None, title: str = ""):
         """End of a job (called on the UI thread)."""
         self.unspin()
-        self.progress.set(1 if ok else 0)
-        self.primary_btn.configure(state="normal")
+        self.primary_btn.configure(state="normal", text=self._primary_text)
         if self.cancel_btn:
             self.cancel_btn.grid_remove()
+        if ok:
+            self.progress.set(1)
+        else:
+            self.progress.grid_remove()
         self.set_status(message, "ok" if ok else "err")
         if ok and result is not None:
             folder = result if result.is_dir() else result.parent
             self.result_dir = str(folder)
+            self.result_path = str(result)
             self.open_btn.grid()
+            if result.is_file():
+                self.openfile_btn.grid()
             self.app.record(self.KIND, title, folder)
 
 
@@ -701,39 +812,63 @@ def _types(label, exts):
 
 
 TOOLS = [
-    dict(key="pdf2word", title="PDF → Word", action="Convert to Word", label="PDF FILE",
+    dict(key="pdf2word", icon="📝", title="PDF → Word", tag="Editable .docx",
+         action="Convert to Word", label="PDF FILE", accepts="a PDF file",
          desc="Turn a PDF into an editable Word (.docx) file. Works best with text-based PDFs.",
          exts=(".pdf",), types=PDF_TYPES),
-    dict(key="pdf2img", title="PDF → Images", action="Export images", label="PDF FILE",
+    dict(key="pdf2img", icon="🖼", title="PDF → Images", tag="One image per page",
+         action="Export images", label="PDF FILE", accepts="a PDF file",
          desc="Save every page of a PDF as a PNG or JPG image.",
          exts=(".pdf",), types=PDF_TYPES),
-    dict(key="pdf2txt", title="PDF → Text", action="Extract text", label="PDF FILE",
+    dict(key="pdf2txt", icon="🔤", title="PDF → Text", tag="Plain .txt file",
+         action="Extract text", label="PDF FILE", accepts="a PDF file",
          desc="Pull all the text out of a PDF into a .txt file.",
          exts=(".pdf",), types=PDF_TYPES),
-    dict(key="office2pdf", title="Office → PDF", action="Convert to PDF", label="DOCUMENT",
+    dict(key="office2pdf", icon="📄", title="Office → PDF", tag="Word, Excel, PPT",
+         action="Convert to PDF", label="DOCUMENT", accepts="a Word, Excel, PowerPoint or text file",
          desc="Word, Excel, PowerPoint, OpenDocument, RTF or text to PDF. "
               "Needs LibreOffice (free) or Microsoft Word installed.",
          exts=OFFICE_EXTS, types=_types("Office documents", OFFICE_EXTS)),
-    dict(key="img2pdf", title="Images → PDF", action="Create PDF", label="IMAGES (in page order)",
+    dict(key="img2pdf", icon="📷", title="Images → PDF", tag="Combine pictures",
+         action="Create PDF", label="IMAGES (in page order)", accepts="image files",
          desc="Combine one or more images into a single PDF.",
          exts=IMG_EXTS, types=_types("Images", IMG_EXTS), multi=True, default_name="images.pdf"),
-    dict(key="merge", title="Merge PDFs", action="Merge PDFs", label="PDF FILES (in merge order)",
+    dict(key="merge", icon="🔗", title="Merge PDFs", tag="Join into one",
+         action="Merge PDFs", label="PDF FILES (in merge order)", accepts="PDF files",
          desc="Join several PDFs into one. Use the arrows to set the order.",
          exts=(".pdf",), types=PDF_TYPES, multi=True, default_name="merged.pdf"),
-    dict(key="split", title="Split PDF", action="Split PDF", label="PDF FILE",
+    dict(key="split", icon="✂", title="Split PDF", tag="Extract pages",
+         action="Split PDF", label="PDF FILE", accepts="a PDF file",
          desc="Extract chosen pages into a new PDF, or save each page as its own file.",
          exts=(".pdf",), types=PDF_TYPES),
-    dict(key="compress", title="Compress PDF", action="Compress PDF", label="PDF FILE",
+    dict(key="compress", icon="📉", title="Compress PDF", tag="Make it smaller",
+         action="Compress PDF", label="PDF FILE", accepts="a PDF file",
          desc="Make a PDF smaller. Higher levels also shrink embedded images.",
          exts=(".pdf",), types=PDF_TYPES),
-    dict(key="protect", title="Protect PDF", action="Protect PDF", label="PDF FILE",
+    dict(key="protect", icon="🔒", title="Protect PDF", tag="Add a password",
+         action="Protect PDF", label="PDF FILE", accepts="a PDF file",
          desc="Add a password (AES-256) so the PDF can't be opened without it.",
          exts=(".pdf",), types=PDF_TYPES),
-    dict(key="unlock", title="Unlock PDF", action="Unlock PDF", label="PDF FILE",
+    dict(key="unlock", icon="🔓", title="Unlock PDF", tag="Remove password",
+         action="Unlock PDF", label="PDF FILE", accepts="a PDF file",
          desc="Remove the password from a PDF you have the password for.",
          exts=(".pdf",), types=PDF_TYPES),
 ]
 TOOL_BY_KEY = {t["key"]: t for t in TOOLS}
+TOOL_GROUPS = [("CONVERT", ["pdf2word", "pdf2img", "pdf2txt", "office2pdf", "img2pdf"]),
+               ("ORGANIZE", ["merge", "split", "compress"]),
+               ("SECURE", ["protect", "unlock"])]
+
+LEVEL_HINTS = {
+    "Light": "Lossless cleanup only. Safest, but the smallest savings.",
+    "Balanced": "Good quality and noticeably smaller. Best for most files.",
+    "Strong": "Smallest size. Images may look a little softer.",
+}
+
+
+def clean_path(text: str) -> str:
+    """Accept paths pasted from Explorer's 'Copy as path' (which adds quotes)."""
+    return text.strip().strip('"').strip("'").strip()
 
 
 class DocumentsPage(BasePage):
@@ -746,6 +881,7 @@ class DocumentsPage(BasePage):
         store = app.store
         self.tool = TOOLS[0]
         self.files: list[Path] = []
+        self._info_job = None
         self.single_var = ctk.StringVar()
         self.out_var = ctk.StringVar(value=store.get("doc_out", DEFAULT_FOLDER))
         self.img_fmt_var = ctk.StringVar(value="PNG")
@@ -757,37 +893,75 @@ class DocumentsPage(BasePage):
         self.level_var = ctk.StringVar(value="Balanced")
         self.pw_var = ctk.StringVar()
         self.pw2_var = ctk.StringVar()
+        self.show_pw_var = ctk.BooleanVar(value=False)
+        self.pw_entries: list[ctk.CTkEntry] = []
 
         self._build_picker()
         self._build_inputs()
         self.build_footer(4, "Convert", self._start)
+        self.single_var.trace_add("write", lambda *_: self._schedule_info())
         start = store.get("last_tool", "pdf2word")
         self.select_tool(start if start in TOOL_BY_KEY else "pdf2word")
 
     # ---------------- UI construction ---------------- #
     def _build_picker(self):
+        """Grouped tool tiles: Convert / Organize / Secure."""
         grid = ctk.CTkFrame(self.top, fg_color="transparent")
         grid.grid(row=0, column=0, sticky="ew")
-        grid.columnconfigure(tuple(range(5)), weight=1, uniform="chip")
-        self.chips = {}
-        for i, tool in enumerate(TOOLS):
-            chip = ctk.CTkButton(grid, text=tool["title"], height=46, corner_radius=12,
-                                 border_width=1, font=ctk.CTkFont(size=13, weight="bold"),
-                                 command=lambda k=tool["key"]: self.select_tool(k))
-            chip.grid(row=i // 5, column=i % 5, sticky="ew", padx=4, pady=4)
-            self.chips[tool["key"]] = chip
-        self.desc_label = ctk.CTkLabel(self.top, text="", text_color=MUTED, anchor="w",
-                                       justify="left", wraplength=CONTENT_W,
+        grid.columnconfigure(tuple(range(5)), weight=1, uniform="tile")
+        self.tiles: dict[str, Tile] = {}
+
+        def group_label(row, col, span, text):
+            ctk.CTkLabel(grid, text=text, text_color=MUTED, anchor="w",
+                         font=ctk.CTkFont(size=12, weight="bold")
+                         ).grid(row=row, column=col, columnspan=span, sticky="w", padx=6, pady=(10, 2))
+
+        def place(keys, row, col0):
+            for i, key in enumerate(keys):
+                t = TOOL_BY_KEY[key]
+                tile = Tile(grid, t["icon"], t["title"], t["tag"], lambda k=key: self.select_tool(k))
+                tile.grid(row=row, column=col0 + i, sticky="nsew", padx=4, pady=4)
+                self.tiles[key] = tile
+
+        (_, convert), (_, organize), (_, secure) = TOOL_GROUPS
+        group_label(0, 0, 5, "CONVERT")
+        place(convert, 1, 0)
+        group_label(2, 0, 3, "ORGANIZE")
+        group_label(2, 3, 2, "SECURE")
+        place(organize, 3, 0)
+        place(secure, 3, 3)
+
+        # Description panel for the selected tool
+        self.desc_box = ctk.CTkFrame(self.top, fg_color=ACCENT_SOFT, corner_radius=12)
+        self.desc_box.grid(row=1, column=0, sticky="ew", padx=4, pady=(14, 18))
+        self.desc_title = ctk.CTkLabel(self.desc_box, text="", anchor="w", text_color=TEXT,
+                                       font=ctk.CTkFont(size=15, weight="bold"))
+        self.desc_title.pack(anchor="w", padx=16, pady=(12, 0))
+        self.desc_label = ctk.CTkLabel(self.desc_box, text="", text_color=MUTED, anchor="w",
+                                       justify="left", wraplength=CONTENT_W - 60,
                                        font=ctk.CTkFont(size=14))
-        self.desc_label.grid(row=1, column=0, sticky="w", padx=6, pady=(8, 16))
+        self.desc_label.pack(anchor="w", padx=16, pady=(2, 12))
 
     def _build_inputs(self):
         inner = self.inner
 
-        # Row 0: single file input
-        self.single_box = self.make_path_block(inner, "PDF FILE", self.single_var, self._browse_single)
+        # Row 0: single file input (+ live file summary and wrong-type hint)
+        self.single_box = ctk.CTkFrame(inner, fg_color="transparent")
         self.single_box.grid(row=0, column=0, sticky="ew", pady=(0, 18))
-        self.single_label = self.single_box.winfo_children()[0]
+        self.single_box.columnconfigure(0, weight=1)
+        self.single_label = self.field_label(self.single_box, 0, "PDF FILE")
+        self.make_entry(self.single_box, self.single_var, "Choose a file, or paste its path here"
+                        ).grid(row=1, column=0, sticky="ew", padx=(0, 10))
+        ctk.CTkButton(self.single_box, text="Browse", width=100, height=44, corner_radius=10,
+                      fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color="white",
+                      font=ctk.CTkFont(size=14, weight="bold"), command=self._browse_single
+                      ).grid(row=1, column=1)
+        self.file_info = ctk.CTkLabel(self.single_box, text="", anchor="w", justify="left",
+                                      wraplength=CONTENT_W - 80, text_color=MUTED)
+        self.file_info.grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        self.hint_btn = self.link_button(self.single_box, "", lambda: None)
+        self.hint_btn.grid(row=3, column=0, columnspan=2, sticky="w")
+        self.hint_btn.grid_remove()
 
         # Row 1: multi file list
         self.multi_box = ctk.CTkFrame(inner, fg_color="transparent")
@@ -799,21 +973,19 @@ class DocumentsPage(BasePage):
         self.multi_label = ctk.CTkLabel(head, text="FILES", text_color=MUTED, anchor="w",
                                         font=ctk.CTkFont(size=13, weight="bold"))
         self.multi_label.grid(row=0, column=0, sticky="w")
-        self.secondary_button(head, "Clear all", self._clear_files, width=90, height=34
-                              ).grid(row=0, column=1, padx=(0, 8))
-        self.secondary_button(head, "+ Add files", self._add_files, width=110, height=34
-                              ).grid(row=0, column=2)
+        self.clear_btn = self.secondary_button(head, "Clear all", self._clear_files, width=90, height=34)
+        self.clear_btn.grid(row=0, column=1, padx=(0, 8))
+        ctk.CTkButton(head, text="+ Add files", width=110, height=34, corner_radius=10,
+                      fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color="white",
+                      font=ctk.CTkFont(size=13, weight="bold"), command=self._add_files
+                      ).grid(row=0, column=2)
         self.files_frame = ctk.CTkFrame(self.multi_box, fg_color="transparent")
         self.files_frame.grid(row=1, column=0, sticky="ew")
         self.files_frame.columnconfigure(0, weight=1)
 
-        # Row 2: output folder
-        self.make_path_block(inner, "OUTPUT FOLDER", self.out_var, self._browse_out
-                             ).grid(row=2, column=0, sticky="ew", pady=(0, 18))
-
-        # Row 3: per-tool options (all stacked in one cell, one visible at a time)
+        # Row 2: per-tool options (all stacked in one cell, one visible at a time)
         self.opt_container = ctk.CTkFrame(inner, fg_color="transparent", height=0)
-        self.opt_container.grid(row=3, column=0, sticky="ew")
+        self.opt_container.grid(row=2, column=0, sticky="ew")
         self.opt_container.columnconfigure(0, weight=1)
         self.opts: dict[str, ctk.CTkFrame] = {}
 
@@ -843,26 +1015,41 @@ class DocumentsPage(BasePage):
 
         f = new_opt("split")
         f.columnconfigure(0, weight=1)
-        self.field_label(f, 0, "PAGES (leave empty for all)  e.g. 1-3, 5, 8-")
-        self.make_entry(f, self.pages_var, "All pages").grid(row=1, column=0, sticky="ew")
+        self.pages_label = self.field_label(f, 0, "PAGES TO EXTRACT  ·  leave empty for all pages")
+        self.make_entry(f, self.pages_var, "e.g.  1-3, 5, 8-").grid(row=1, column=0, sticky="ew")
         self.make_check(f, "Save every selected page as a separate PDF", self.separate_var
                         ).grid(row=2, column=0, sticky="w", pady=(12, 18))
 
         f = new_opt("compress")
-        Segmented(self.stack(f, "COMPRESSION LEVEL", 0), ["Light", "Balanced", "Strong"],
-                  self.level_var).grid(row=1, column=0)
-        ctk.CTkLabel(f, text="Light = lossless cleanup.  Balanced / Strong = also reduce image quality.",
-                     text_color=MUTED, anchor="w").grid(row=1, column=1, sticky="w", pady=(0, 18))
+        Segmented(self.stack(f, "COMPRESSION LEVEL", 0), list(LEVEL_HINTS), self.level_var,
+                  command=self._on_level).grid(row=1, column=0)
+        self.level_hint = ctk.CTkLabel(f, text="", text_color=MUTED, anchor="w", justify="left",
+                                       wraplength=380)
+        self.level_hint.grid(row=0, column=1, sticky="sw", pady=(0, 28))
 
         f = new_opt("protect")
         s = self.stack(f, "PASSWORD", 0)
-        self.make_entry(s, self.pw_var, show="•", width=260).grid(row=1, column=0)
+        e = self.make_entry(s, self.pw_var, show="•", width=260)
+        e.grid(row=1, column=0)
+        self.pw_entries.append(e)
         s = self.stack(f, "REPEAT PASSWORD", 1)
-        self.make_entry(s, self.pw2_var, show="•", width=260).grid(row=1, column=0)
+        e = self.make_entry(s, self.pw2_var, show="•", width=260)
+        e.grid(row=1, column=0)
+        self.pw_entries.append(e)
+        self.make_check(f, "Show password", self.show_pw_var, self._toggle_pw
+                        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(0, 18))
 
         f = new_opt("unlock")
         s = self.stack(f, "CURRENT PASSWORD", 0)
-        self.make_entry(s, self.pw_var, show="•", width=300).grid(row=1, column=0)
+        e = self.make_entry(s, self.pw_var, show="•", width=300)
+        e.grid(row=1, column=0)
+        self.pw_entries.append(e)
+        ctk.CTkLabel(f, text="Leave empty if the PDF has no password.", text_color=MUTED, anchor="w"
+                     ).grid(row=0, column=1, sticky="sw", pady=(0, 28))
+
+        # Row 3: output folder
+        self.make_path_block(inner, "SAVE TO FOLDER", self.out_var, self._browse_out
+                             ).grid(row=3, column=0, sticky="ew", pady=(0, 18))
 
     # ---------------- tool selection ---------------- #
     def select_tool(self, key: str):
@@ -870,20 +1057,15 @@ class DocumentsPage(BasePage):
         self.tool = tool
         self.app.store.set("last_tool", key)
 
-        for k, chip in self.chips.items():
-            if k == key:
-                chip.configure(fg_color=ACCENT, hover_color=ACCENT_HOVER,
-                               border_color=ACCENT, text_color="white")
-            else:
-                chip.configure(fg_color=CARD, hover_color=HOVER,
-                               border_color=BORDER, text_color=TEXT)
+        for k, tile in self.tiles.items():
+            tile.set_active(k == key)
+        self.desc_title.configure(text=f"{tool['icon']}  {tool['title']}")
         self.desc_label.configure(text=tool["desc"])
-        self.primary_btn.configure(text=tool["action"])
+        self.set_primary_text(tool["action"])
 
         if tool.get("multi"):
             self.single_box.grid_remove()
             self.multi_box.grid()
-            self.multi_label.configure(text=tool["label"])
             self.files = [f for f in self.files if f.suffix.lower() in tool["exts"]]
             self.outname_var.set(tool["default_name"])
             self._render_files()
@@ -891,25 +1073,82 @@ class DocumentsPage(BasePage):
             self.multi_box.grid_remove()
             self.single_box.grid()
             self.single_label.configure(text=tool["label"])
-            current = self.single_var.get().strip()
-            if current and Path(current).suffix.lower() not in tool["exts"]:
-                self.single_var.set("")
+            self._update_file_info()
 
         for name, frame in self.opts.items():
             frame.grid() if name == key else frame.grid_remove()
         # Tk keeps a container's old size once all its children are hidden, so reset it
         # (children still decide the size whenever one is visible).
         self.opt_container.configure(height=1)
+        self._on_level(self.level_var.get())
+        self.pw_var.set("")
+        self.pw2_var.set("")
+        self.reset_footer()
 
-        self.progress.set(0)
-        self.set_status("Ready.")
-        self.open_btn.grid_remove()
+    def _on_level(self, value):
+        self.level_hint.configure(text=LEVEL_HINTS.get(value, ""))
+
+    def _toggle_pw(self):
+        for entry in self.pw_entries:
+            entry.configure(show="" if self.show_pw_var.get() else "•")
+
+    # ---------------- single-file feedback ---------------- #
+    def _schedule_info(self):
+        if self._info_job:
+            self.after_cancel(self._info_job)
+        self._info_job = self.after(250, self._update_file_info)
+
+    def _update_file_info(self):
+        self._info_job = None
+        self.hint_btn.grid_remove()
+        if self.tool.get("multi"):
+            return
+        text = clean_path(self.single_var.get())
+        if not text:
+            self.file_info.configure(text="", text_color=MUTED)
+            return
+        path = Path(text)
+        if not path.is_file():
+            self.file_info.configure(text="File not found. Check the path or use Browse.", text_color=RED)
+            return
+        ext = path.suffix.lower()
+        if ext not in self.tool["exts"]:
+            self.file_info.configure(
+                text=f"'{path.name}' is a {ext.lstrip('.').upper() or 'unknown'} file, "
+                     f"but {self.tool['title']} needs {self.tool['accepts']}.", text_color=RED)
+            better = [t for t in TOOLS if ext in t["exts"]] if ext != ".pdf" else []
+            if better:
+                t = better[0]
+                self.hint_btn.configure(text=f"Switch to {t['icon']} {t['title']} →",
+                                        command=lambda k=t["key"]: self.select_tool(k))
+                self.hint_btn.grid()
+            return
+        details = [fmt_size(path.stat().st_size)]
+        pages = None
+        if ext == ".pdf":
+            try:
+                fitz = import_pymupdf()
+                doc = fitz.open(str(path))
+                if doc.needs_pass:
+                    details.append("password-protected")
+                else:
+                    pages = doc.page_count
+                    details.append(f"{pages} page{'s' if pages != 1 else ''}")
+                doc.close()
+            except Exception:                      # noqa: BLE001
+                pass
+        self.file_info.configure(text=f"✓  {path.name}   ·   " + "   ·   ".join(details),
+                                 text_color=GREEN)
+        if self.tool["key"] == "split" and pages:
+            self.pages_label.configure(text=f"PAGES TO EXTRACT  ·  this PDF has {pages} pages, "
+                                            f"leave empty for all")
 
     # ---------------- file pickers ---------------- #
     def _browse_single(self):
         path = filedialog.askopenfilename(title="Select a file", filetypes=self.tool["types"])
         if path:
             self.single_var.set(path)
+            self._update_file_info()
 
     def _browse_out(self):
         path = filedialog.askdirectory(title="Select output folder")
@@ -941,45 +1180,69 @@ class DocumentsPage(BasePage):
     def _render_files(self):
         for child in self.files_frame.winfo_children():
             child.destroy()
+        label = self.tool.get("label", "FILES")
         if not self.files:
-            ctk.CTkLabel(self.files_frame, text="No files added yet. Click '+ Add files'.",
-                         text_color=MUTED, anchor="w").grid(row=0, column=0, sticky="w", pady=6)
+            self.multi_label.configure(text=label)
+            self.clear_btn.grid_remove()
+            empty = ctk.CTkFrame(self.files_frame, fg_color=INPUT, corner_radius=12,
+                                 border_width=1, border_color=BORDER)
+            empty.grid(row=0, column=0, sticky="ew")
+            ctk.CTkLabel(empty, text="No files yet.  Click “+ Add files” to choose some.",
+                         text_color=MUTED).pack(pady=22)
             return
+        self.clear_btn.grid()
+        self.multi_label.configure(text=f"{label}   ·   {len(self.files)} added")
+        last = len(self.files) - 1
         for i, path in enumerate(self.files):
             row = ctk.CTkFrame(self.files_frame, fg_color=INPUT, corner_radius=10)
             row.grid(row=i, column=0, sticky="ew", pady=3)
             row.columnconfigure(1, weight=1)
-            name = path.name if len(path.name) <= 70 else path.name[:67] + "..."
+            name = path.name if len(path.name) <= 62 else path.name[:59] + "..."
+            try:
+                size = fmt_size(path.stat().st_size)
+            except OSError:
+                size = "missing"
             ctk.CTkLabel(row, text=str(i + 1), width=30, text_color=MUTED
                          ).grid(row=0, column=0, padx=(8, 0), pady=7)
             ctk.CTkLabel(row, text=name, anchor="w", text_color=TEXT
                          ).grid(row=0, column=1, sticky="w", padx=6)
-            for col, (txt, cmd) in enumerate((("↑", lambda i=i: self._move(i, -1)),
-                                              ("↓", lambda i=i: self._move(i, 1)),
-                                              ("✕", lambda i=i: self._remove(i)))):
+            ctk.CTkLabel(row, text=size, text_color=MUTED, font=ctk.CTkFont(size=12)
+                         ).grid(row=0, column=2, padx=(6, 10))
+            buttons = (("↑", lambda i=i: self._move(i, -1), i == 0),
+                       ("↓", lambda i=i: self._move(i, 1), i == last),
+                       ("✕", lambda i=i: self._remove(i), False))
+            for col, (txt, cmd, disabled) in enumerate(buttons):
                 ctk.CTkButton(row, text=txt, width=32, height=28, corner_radius=8,
                               fg_color="transparent", hover_color=HOVER, text_color=TEXT,
-                              command=cmd).grid(row=0, column=2 + col, padx=(0, 6 if col == 2 else 0))
+                              text_color_disabled=BORDER,
+                              state="disabled" if disabled else "normal",
+                              command=cmd).grid(row=0, column=3 + col, padx=(0, 6 if col == 2 else 0))
 
     # ---------------- run ---------------- #
     def _start(self):
         tool, key = self.tool, self.tool["key"]
-        out_dir = Path(self.out_var.get().strip())
+        out_dir = Path(clean_path(self.out_var.get()))
 
         # Inputs
         if tool.get("multi"):
             files = list(self.files)
             if not files:
-                return self.set_status("Please add at least one file.", "err")
+                return self.set_status("Please add at least one file first (click “+ Add files”).", "err")
             if key == "merge" and len(files) < 2:
                 return self.set_status("Add at least two PDFs to merge.", "err")
             missing = [f.name for f in files if not f.is_file()]
             if missing:
                 return self.set_status(f"File not found: {missing[0]}", "err")
         else:
-            src = Path(self.single_var.get().strip())
-            if not src.is_file() or src.suffix.lower() not in tool["exts"]:
-                return self.set_status(f"Please select a valid file ({', '.join(tool['exts'][:4])}...).", "err")
+            raw = clean_path(self.single_var.get())
+            if not raw:
+                return self.set_status("Please choose a file first (click Browse).", "err")
+            src = Path(raw)
+            if not src.is_file():
+                return self.set_status("That file could not be found. Check the path or use Browse.", "err")
+            if src.suffix.lower() not in tool["exts"]:
+                return self.set_status(f"{tool['title']} needs {tool['accepts']}. "
+                                       f"'{src.name}' is a different type of file.", "err")
             files = [src]
         if not out_dir.is_dir():
             return self.set_status("Please select a valid output folder.", "err")
@@ -1030,32 +1293,47 @@ class DocumentsPage(BasePage):
 # --------------------------------------------------------------------------- #
 # Page 2: Media Downloader
 # --------------------------------------------------------------------------- #
+def fetch_bytes(url: str, timeout: int = 8) -> bytes | None:
+    """Download a small file (a thumbnail). Returns None on any failure."""
+    try:
+        import urllib.request
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:      # noqa: S310
+            return resp.read()
+    except Exception:                              # noqa: BLE001
+        return None
+
+
 class MediaPage(BasePage):
     KIND = "Media"
-    VIDEO, AUDIO = "Video (MP4)", "Audio only"
-    DEFAULT_VIDEO_QUALITIES = ["Best available", "2160p (4K)", "1440p", "1080p",
-                               "720p", "480p", "360p", "240p"]
-    AUDIO_FORMATS = ["MP3", "M4A", "WAV"]
-    AUDIO_BITRATES = ["320 kbps", "256 kbps", "192 kbps", "128 kbps", "96 kbps"]
+    VIDEO, AUDIO = "🎬  Video (MP4)", "🎵  Audio only"
+    DEFAULT_VIDEO_QUALITIES = ["Best available", "2160p · 4K", "1440p · 2K", "1080p · Full HD",
+                               "720p · HD", "480p", "360p", "240p"]
+    QUALITY_NAMES = {2160: "2160p · 4K", 1440: "1440p · 2K", 1080: "1080p · Full HD", 720: "720p · HD"}
+    AUDIO_FORMATS = ["MP3 · works everywhere", "M4A · better quality", "WAV · lossless, large"]
+    AUDIO_BITRATES = ["320 kbps · best", "256 kbps", "192 kbps · recommended",
+                      "128 kbps · smaller", "96 kbps · smallest"]
 
     def __init__(self, master, app):
         super().__init__(master, app, "Media Downloader",
-                         "Download videos or playlists as MP4, or extract the audio. "
-                         "Pick the quality you want.")
+                         "Paste a link, pick video or audio, and choose the quality you want.")
         self.url_var = ctk.StringVar()
         self.out_var = ctk.StringVar(value=app.store.get("media_out", DEFAULT_FOLDER))
         self.mode_var = ctk.StringVar(value=self.VIDEO)
         self.vq_var = ctk.StringVar(value="Best available")
-        self.afmt_var = ctk.StringVar(value="MP3")
-        self.abit_var = ctk.StringVar(value="192 kbps")
+        self.afmt_var = ctk.StringVar(value=self.AUDIO_FORMATS[0])
+        self.abit_var = ctk.StringVar(value="192 kbps · recommended")
         self.playlist_var = ctk.BooleanVar(value=False)
         self._cancel = threading.Event()
         self._yt = None
+        self._checked_url = ""
+        self._thumb_ref = None
 
         self._build_banner()
         self._build_form()
         self.build_footer(6, "Download", self._start, cancel_cmd=self._on_cancel)
         self._on_mode(self.VIDEO)
+        self.url_var.trace_add("write", lambda *_: self._on_url_changed())
 
     def _build_banner(self):
         if ffmpeg_available():
@@ -1064,47 +1342,66 @@ class MediaPage(BasePage):
                               border_width=1, border_color=WARN_BORDER)
         banner.grid(row=0, column=0, sticky="ew", pady=(0, 16))
         ctk.CTkLabel(banner, anchor="w", justify="left", text_color=TEXT, wraplength=CONTENT_W - 60,
-                     text="FFmpeg was not found. Audio conversion is unavailable and video quality "
+                     text="⚠  FFmpeg was not found. Audio conversion is unavailable and video quality "
                           "will be limited. Install it with:  winget install ffmpeg  "
                           "(then restart this app).").pack(padx=18, pady=14, anchor="w")
 
     def _build_form(self):
         inner = self.inner
 
-        self.field_label(inner, 0, "VIDEO OR PLAYLIST URL")
+        # Row 0-1: link
+        self.field_label(inner, 0, "VIDEO OR PLAYLIST LINK")
         row = ctk.CTkFrame(inner, fg_color="transparent")
         row.grid(row=1, column=0, sticky="ew")
         row.columnconfigure(0, weight=1)
-        self.url_entry = self.make_entry(row, self.url_var, "https://...")
+        self.url_entry = self.make_entry(row, self.url_var, "Paste a link here (https://...)")
         self.url_entry.grid(row=0, column=0, sticky="ew", padx=(0, 10))
         self.url_entry.bind("<Return>", lambda _e: self._check())
-        self.secondary_button(row, "Paste", self._paste, width=90).grid(row=0, column=1, padx=(0, 10))
+        ctk.CTkButton(row, text="Paste", width=90, height=44, corner_radius=10,
+                      fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color="white",
+                      font=ctk.CTkFont(size=14, weight="bold"), command=self._paste
+                      ).grid(row=0, column=1, padx=(0, 10))
         self.check_btn = self.secondary_button(row, "Check link", self._check, width=110)
         self.check_btn.grid(row=0, column=2)
 
-        self.info_label = ctk.CTkLabel(inner, text="", text_color=MUTED, anchor="w", justify="left",
-                                       wraplength=CONTENT_W - 120)
-        self.info_label.grid(row=2, column=0, sticky="w", pady=(8, 10))
+        # Row 2: preview card (hidden until a link has been checked)
+        self.preview = ctk.CTkFrame(inner, fg_color=INPUT, corner_radius=14,
+                                    border_width=1, border_color=BORDER)
+        self.preview.grid(row=2, column=0, sticky="ew", pady=(14, 0))
+        self.preview.columnconfigure(1, weight=1)
+        self.thumb = ctk.CTkLabel(self.preview, text="▶", width=128, height=72, corner_radius=8,
+                                  fg_color=BORDER, text_color=MUTED, font=ctk.CTkFont(size=24))
+        self.thumb.grid(row=0, column=0, padx=14, pady=14)
+        self.info_label = ctk.CTkLabel(self.preview, text="", text_color=TEXT, anchor="w",
+                                       justify="left", wraplength=CONTENT_W - 260,
+                                       font=ctk.CTkFont(size=14, weight="bold"))
+        self.info_label.grid(row=0, column=1, sticky="w", padx=(0, 14))
+        self.preview.grid_remove()
 
-        self.make_path_block(inner, "OUTPUT FOLDER", self.out_var, self._browse_out
-                             ).grid(row=3, column=0, sticky="ew", pady=(0, 18))
-
+        # Row 3: format / quality
         opts = ctk.CTkFrame(inner, fg_color="transparent")
-        opts.grid(row=4, column=0, sticky="ew")
-        Segmented(self.stack(opts, "FORMAT", 0), [self.VIDEO, self.AUDIO], self.mode_var,
+        opts.grid(row=3, column=0, sticky="ew", pady=(18, 0))
+        Segmented(self.stack(opts, "DOWNLOAD AS", 0), [self.VIDEO, self.AUDIO], self.mode_var,
                   command=self._on_mode).grid(row=1, column=0)
         self.vq_stack = self.stack(opts, "VIDEO QUALITY", 1)
-        self.vq_menu = self.make_menu(self.vq_stack, self.vq_var, self.DEFAULT_VIDEO_QUALITIES)
+        self.vq_menu = self.make_menu(self.vq_stack, self.vq_var, self.DEFAULT_VIDEO_QUALITIES, width=200)
         self.vq_menu.grid(row=1, column=0)
         self.afmt_stack = self.stack(opts, "AUDIO FORMAT", 1)
         self.make_menu(self.afmt_stack, self.afmt_var, self.AUDIO_FORMATS, command=self._on_afmt,
-                       width=130).grid(row=1, column=0)
+                       width=220).grid(row=1, column=0)
         self.abit_stack = self.stack(opts, "AUDIO QUALITY", 2)
-        self.abit_menu = self.make_menu(self.abit_stack, self.abit_var, self.AUDIO_BITRATES, width=150)
+        self.abit_menu = self.make_menu(self.abit_stack, self.abit_var, self.AUDIO_BITRATES, width=200)
         self.abit_menu.grid(row=1, column=0)
 
-        self.make_check(inner, "Download the whole playlist when the link is a playlist",
-                        self.playlist_var).grid(row=5, column=0, sticky="w", pady=(0, 16))
+        # Row 4: playlist option (only shown for playlist links)
+        self.playlist_check = self.make_check(inner, "Download the whole playlist, not just one video",
+                                              self.playlist_var)
+        self.playlist_check.grid(row=4, column=0, sticky="w", pady=(0, 18))
+        self.playlist_check.grid_remove()
+
+        # Row 5: output folder
+        self.make_path_block(inner, "SAVE TO FOLDER", self.out_var, self._browse_out
+                             ).grid(row=5, column=0, sticky="ew", pady=(0, 18))
 
     # ---------------- small UI handlers ---------------- #
     def _browse_out(self):
@@ -1116,11 +1413,27 @@ class MediaPage(BasePage):
         try:
             text = self.clipboard_get().strip()
         except tkinter.TclError:
-            return
+            return self.set_status("Your clipboard is empty. Copy a video link first.", "err")
         if text:
             self.url_var.set(text)
             if is_valid_url(text):
                 self._check()
+            else:
+                self.set_status("That doesn't look like a link. It should start with http:// or https://", "err")
+
+    def _on_url_changed(self):
+        url = self.url_var.get().strip()
+        is_list = is_valid_url(url) and looks_like_playlist(url)
+        if is_list:
+            self.playlist_check.grid()
+            if "/playlist" in urlparse(url).path:
+                self.playlist_var.set(True)
+        else:
+            self.playlist_check.grid_remove()
+            self.playlist_var.set(False)
+        if url != self._checked_url:                # link edited -> old preview is stale
+            self.preview.grid_remove()
+            self.vq_menu.configure(values=self.DEFAULT_VIDEO_QUALITIES)
 
     def _on_mode(self, value):
         video = value == self.VIDEO
@@ -1129,19 +1442,36 @@ class MediaPage(BasePage):
             stack.grid() if show else stack.grid_remove()
 
     def _on_afmt(self, value):
-        self.abit_menu.configure(state="disabled" if value == "WAV" else "normal")
+        self.abit_menu.configure(state="disabled" if value.startswith("WAV") else "normal")
 
     def _on_cancel(self):
         self._cancel.set()
         self.set_status("Cancelling...")
 
+    def _show_preview(self, text: str, color=TEXT, image=None, icon="▶"):
+        self.info_label.configure(text=text, text_color=color)
+        # Rebuild the thumbnail label each time: CTkLabel can't reliably clear an image.
+        self.thumb.destroy()
+        self._thumb_ref = image
+        if image is not None:
+            self.thumb = ctk.CTkLabel(self.preview, text="", image=image, width=128, height=72)
+        else:
+            self.thumb = ctk.CTkLabel(self.preview, text=icon, width=128, height=72, corner_radius=8,
+                                      fg_color=BORDER, text_color=MUTED, font=ctk.CTkFont(size=24))
+        self.thumb.grid(row=0, column=0, padx=14, pady=14)
+        self.preview.grid()
+
     # ---------------- link check ---------------- #
     def _check(self):
         url = self.url_var.get().strip()
+        if not url:
+            return self.set_status("Paste a video link first.", "err")
         if not is_valid_url(url):
-            return self.set_status("Please enter a valid URL (starting with http:// or https://).", "err")
-        self.check_btn.configure(state="disabled")
-        self.info_label.configure(text="Checking link...", text_color=MUTED)
+            return self.set_status("That doesn't look like a link. It should start with http:// or https://", "err")
+        self.status_box.grid_remove()
+        self.check_btn.configure(state="disabled", text="Checking...")
+        self._checked_url = url
+        self._show_preview("Looking up this link...", MUTED, icon="…")
         playlist = self.playlist_var.get() and looks_like_playlist(url)
         threading.Thread(target=self._check_worker, args=(url, playlist), daemon=True).start()
 
@@ -1149,7 +1479,7 @@ class MediaPage(BasePage):
         try:
             import yt_dlp
         except ImportError:
-            return self.ui(self._on_info, None, "yt-dlp is not installed. Run: pip install yt-dlp")
+            return self.ui(self._on_info, url, None, "yt-dlp is not installed. Run: pip install yt-dlp", None)
         opts = {"quiet": True, "no_warnings": True, "skip_download": True}
         if playlist:
             opts.update(noplaylist=False, extract_flat="in_playlist")
@@ -1158,47 +1488,64 @@ class MediaPage(BasePage):
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(url, download=False)
-            self.ui(self._on_info, info, None)
+            thumb = fetch_bytes(info["thumbnail"]) if info and info.get("thumbnail") else None
+            self.ui(self._on_info, url, info, None, thumb)
         except Exception as exc:                   # noqa: BLE001
-            self.ui(self._on_info, None, ANSI_RE.sub("", str(exc)).strip())
+            self.ui(self._on_info, url, None, ANSI_RE.sub("", str(exc)).strip(), None)
 
-    def _on_info(self, info, error):
-        self.check_btn.configure(state="normal")
+    def _make_thumb(self, data: bytes | None):
+        if not data:
+            return None
+        try:
+            import io
+            from PIL import Image, ImageOps
+            img = ImageOps.fit(Image.open(io.BytesIO(data)).convert("RGB"), (256, 144))
+            return ctk.CTkImage(light_image=img, dark_image=img, size=(128, 72))
+        except Exception:                          # noqa: BLE001
+            return None
+
+    def _on_info(self, url, info, error, thumb_bytes):
+        if url != self.url_var.get().strip():
+            return                                  # the link changed while we were looking
+        self.check_btn.configure(state="normal", text="Check link")
         if error or not info:
-            return self.info_label.configure(text=f"Could not read this link: {error}", text_color=RED)
+            return self._show_preview(f"Could not read this link.\n{error}", RED, icon="!")
         title = info.get("title") or "Untitled"
         if info.get("_type") == "playlist":
             count = len(info.get("entries") or [])
-            self.info_label.configure(text=f"Playlist: {title}  ·  {count} videos", text_color=TEXT)
-            return
+            self.playlist_check.configure(text=f"Download the whole playlist  ({count} videos)")
+            return self._show_preview(f"{title}\nPlaylist  ·  {count} videos", icon="🎞")
         who = info.get("uploader") or info.get("channel") or ""
         dur = fmt_duration(info.get("duration"))
-        self.info_label.configure(text=f"{title}\n{'  ·  '.join(x for x in (who, dur) if x)}",
-                                  text_color=TEXT)
+        meta = "  ·  ".join(x for x in (who, dur) if x)
+        self._show_preview(f"{title}\n{meta}" if meta else title, image=self._make_thumb(thumb_bytes))
         heights = sorted({f["height"] for f in info.get("formats", [])
                           if f.get("height") and f.get("vcodec") not in (None, "none")}, reverse=True)
         if heights:
-            self.vq_menu.configure(values=["Best available"] + [f"{h}p" for h in heights])
+            self.vq_menu.configure(values=["Best available"] +
+                                   [self.QUALITY_NAMES.get(h, f"{h}p") for h in heights])
             self.vq_var.set("Best available")
 
     # ---------------- download ---------------- #
     def _start(self):
         url = self.url_var.get().strip()
-        out_dir = Path(self.out_var.get().strip())
+        out_dir = Path(clean_path(self.out_var.get()))
         audio = self.mode_var.get() == self.AUDIO
 
+        if not url:
+            return self.set_status("Paste a video link first.", "err")
         if not is_valid_url(url):
-            return self.set_status("Please enter a valid URL (starting with http:// or https://).", "err")
+            return self.set_status("That doesn't look like a link. It should start with http:// or https://", "err")
         if not out_dir.is_dir():
             return self.set_status("Please select a valid output folder.", "err")
-        if audio and self.afmt_var.get() in ("MP3", "M4A", "WAV") and not ffmpeg_available():
+        if audio and not ffmpeg_available():
             return self.set_status("FFmpeg is required for audio conversion.\n"
-                                   "Install it, restart the app, and check `ffmpeg -version`.", "err")
+                                   "Install it with:  winget install ffmpeg  then restart the app.", "err")
 
         settings = {
             "url": url, "out_dir": out_dir, "audio": audio,
             "height": self._height(self.vq_var.get()),
-            "codec": self.afmt_var.get().lower(),
+            "codec": self.afmt_var.get().split()[0].lower(),
             "bitrate": self.abit_var.get().split()[0],
             "playlist": self.playlist_var.get() and looks_like_playlist(url),
         }
@@ -1299,13 +1646,14 @@ class MediaPage(BasePage):
 class HistoryPage(BasePage):
     def __init__(self, master, app):
         super().__init__(master, app, "History", "Your recent conversions and downloads.")
+        self.filter_var = ctk.StringVar(value="All")
         bar = ctk.CTkFrame(self.inner, fg_color="transparent")
         bar.grid(row=0, column=0, sticky="ew", pady=(0, 12))
-        bar.columnconfigure(0, weight=1)
-        ctk.CTkLabel(bar, text="RECENT ACTIVITY", text_color=MUTED, anchor="w",
-                     font=ctk.CTkFont(size=13, weight="bold")).grid(row=0, column=0, sticky="w")
-        self.secondary_button(bar, "Clear history", self._clear, width=120, height=34
-                              ).grid(row=0, column=1)
+        bar.columnconfigure(1, weight=1)
+        Segmented(bar, ["All", "Document", "Media"], self.filter_var, command=self.refresh
+                  ).grid(row=0, column=0, sticky="w")
+        self.secondary_button(bar, "Clear history", self._clear, width=120, height=40
+                              ).grid(row=0, column=2)
         self.list_frame = ctk.CTkFrame(self.inner, fg_color="transparent")
         self.list_frame.grid(row=1, column=0, sticky="ew")
         self.list_frame.columnconfigure(0, weight=1)
@@ -1315,20 +1663,28 @@ class HistoryPage(BasePage):
         self.app.store.set("history", [])
         self.refresh()
 
-    def refresh(self):
+    def refresh(self, *_):
         for child in self.list_frame.winfo_children():
             child.destroy()
         items = self.app.store.get("history", [])
+        wanted = self.filter_var.get()
+        if wanted != "All":
+            items = [i for i in items if i.get("kind") == wanted]
         if not items:
-            ctk.CTkLabel(self.list_frame, text="Nothing here yet. Finished jobs will show up here.",
-                         text_color=MUTED, anchor="w").grid(row=0, column=0, sticky="w", pady=8)
+            empty = ctk.CTkFrame(self.list_frame, fg_color=INPUT, corner_radius=12,
+                                 border_width=1, border_color=BORDER)
+            empty.grid(row=0, column=0, sticky="ew")
+            ctk.CTkLabel(empty, text="Nothing here yet.\nFinished conversions and downloads will show up here.",
+                         text_color=MUTED, justify="center").pack(pady=28)
             return
         for i, item in enumerate(items[:40]):
             row = ctk.CTkFrame(self.list_frame, fg_color=INPUT, corner_radius=12)
             row.grid(row=i, column=0, sticky="ew", pady=4)
             row.columnconfigure(1, weight=1)
-            ctk.CTkLabel(row, text=item.get("kind", ""), width=84, height=24, corner_radius=8,
-                         fg_color=ACCENT, text_color="white", font=ctk.CTkFont(size=12, weight="bold")
+            kind = item.get("kind", "")
+            ctk.CTkLabel(row, text=kind, width=84, height=24, corner_radius=8,
+                         fg_color=PINK if kind == "Media" else ACCENT, text_color="white",
+                         font=ctk.CTkFont(size=12, weight="bold")
                          ).grid(row=0, column=0, padx=14, pady=14)
             title = item.get("title", "")
             title = title if len(title) <= 64 else title[:61] + "..."
@@ -1342,8 +1698,13 @@ class HistoryPage(BasePage):
                          font=ctk.CTkFont(size=14, weight="bold")).pack(anchor="w")
             ctk.CTkLabel(text, text=when, anchor="w", text_color=MUTED,
                          font=ctk.CTkFont(size=12)).pack(anchor="w")
-            self.secondary_button(row, "Open folder", lambda p=item.get("folder", ""): open_path(p),
-                                  width=110, height=34).grid(row=0, column=2, padx=14)
+            folder = item.get("folder", "")
+            exists = bool(folder) and Path(folder).exists()
+            btn = self.secondary_button(row, "Open folder" if exists else "Folder moved",
+                                        lambda p=folder: open_path(p), width=110, height=34)
+            if not exists:
+                btn.configure(state="disabled")
+            btn.grid(row=0, column=2, padx=14)
 
 
 # --------------------------------------------------------------------------- #
@@ -1356,7 +1717,7 @@ class App(ctk.CTk):
         ctk.set_appearance_mode("Dark" if dark else "Light")
         super().__init__()
         self.title("Toolbox")
-        self.geometry("1080x820")
+        self.geometry("1100x860")
         self.minsize(960, 680)
         self.configure(fg_color=BG)
 
@@ -1375,7 +1736,7 @@ class App(ctk.CTk):
             "media": MediaPage(container, self),
             "history": HistoryPage(container, self),
         }
-        self.show_page("docs")
+        self.show_page(self.store.get("last_page", "docs") if self.store.get("last_page") in self.pages else "docs")
 
     def _build_navbar(self, dark: bool):
         nav = ctk.CTkFrame(self, height=66, corner_radius=0, fg_color=NAV_BG)
@@ -1394,7 +1755,8 @@ class App(ctk.CTk):
         tabs = ctk.CTkFrame(nav, fg_color="transparent")
         tabs.grid(row=0, column=1, sticky="ns")
         self.tabs = {}
-        for key, label in (("docs", "Documents"), ("media", "Media Downloader"), ("history", "History")):
+        for key, label in (("docs", "📄  Documents"), ("media", "⬇  Media Downloader"),
+                           ("history", "🕘  History")):
             tab = NavTab(tabs, label, command=lambda k=key: self.show_page(k))
             tab.pack(side="left", fill="y", padx=2)
             self.tabs[key] = tab
@@ -1420,6 +1782,7 @@ class App(ctk.CTk):
                 page.grid_remove()
         for k, tab in self.tabs.items():
             tab.set_active(k == key)
+        self.store.set("last_page", key)
         if key == "history":
             self.pages["history"].refresh()
 
