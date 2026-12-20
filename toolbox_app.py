@@ -35,8 +35,14 @@ import sys
 import tempfile
 import threading
 import time
+
 from datetime import datetime
 from pathlib import Path
+
+def resource_path(filename: str) -> str:
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))
+    return str(base / filename)
+
 from urllib.parse import parse_qs, urlparse
 
 from PySide6.QtGui import QImage, QImageReader
@@ -44,7 +50,7 @@ from PySide6.QtWidgets import QSlider
 
 from PySide6.QtCore import (QAbstractAnimation, QBuffer, QIODevice, QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRect,
                             QRectF, QSize, QSizeF, Qt, QTimer, QVariantAnimation, Signal, Slot)
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QPainter, QPainterPath, QPalette, QPen, QPixmap, QIcon, QTransform, QKeySequence, QShortcut, QLinearGradient, QRadialGradient
+from PySide6.QtGui import QPageLayout, QColor, QFont, QFontMetrics, QImage, QPainter, QPainterPath, QPalette, QPen, QPixmap, QIcon, QTransform, QKeySequence, QShortcut, QLinearGradient, QRadialGradient
 from PySide6.QtWidgets import (QAbstractButton, QAbstractItemView, QDialog, QListView, QListWidget,
                                QListWidgetItem, QApplication, QButtonGroup, QCheckBox, QComboBox,
                                QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
@@ -99,7 +105,7 @@ class Store:
                 return
 
 
-APP_VERSION = "0.9 (testing)"
+APP_VERSION = "0.9.3"
 # The programmer publishes a small JSON file somewhere on the web and puts its address here, e.g.
 #   {"version": "0.9.1", "url": "https://example.com/DocuHalo-0.9.1.exe", "notes": "Fixes ..."}
 # "Check for app updates" in Settings (and a quiet check once a day) compares it with APP_VERSION.
@@ -107,7 +113,7 @@ UPDATE_URL = "https://raw.githubusercontent.com/Jaycute21/converter/main/version
 
 
 def version_tuple(text) -> tuple:
-    """'0.9 (testing)' -> (0, 9);  '1.2.10' -> (1, 2, 10).  Raises ValueError if there are no numbers."""
+    """'0.9.1' -> (0, 9, 1);  '1.2.10' -> (1, 2, 10).  Raises ValueError if there are no numbers."""
     numbers = re.findall(r"\d+", (str(text).split() or [""])[0])
     if not numbers:
         raise ValueError(f"'{text}' is not a version number.")
@@ -140,6 +146,8 @@ def log_error(what, exc):
 
 
 def package_version(name):
+    if name == "yt-dlp" and YTDLP_ACTIVE:
+        return YTDLP_ACTIVE
     from importlib import metadata
     try:
         return metadata.version(name)
@@ -162,8 +170,155 @@ def diagnostics() -> str:
     return "\n".join(lines)
 
 
+# Tools DocuHalo sets up by itself the first time they are needed (no admin rights, no terminal).
+TOOLS_DIR = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / ".local" / "share")) / "DocuHalo" / "tools"
+FFMPEG_URL = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+YTDLP_DIR = TOOLS_DIR.parent / "yt-dlp"             # a newer downloader saved by "Update downloader"
+YTDLP_ACTIVE = ""                                   # its version, when one is in use
+
+
+def _ver_tuple(text):
+    return tuple(int(x) for x in re.findall(r"\d+", text or ""))
+
+
+def use_updated_ytdlp():
+    """Put a newer yt-dlp (saved by 'Update downloader') in front of the one inside the app.
+    yt-dlp is plain Python, so a downloaded wheel file can be imported as it is. This runs before
+    anything imports yt_dlp. A newer DocuHalo with a newer built-in yt-dlp wins automatically."""
+    global YTDLP_ACTIVE
+    try:
+        wheels = sorted(YTDLP_DIR.glob("yt_dlp-*.whl"), key=lambda p: _ver_tuple(p.name.split("-")[1]), reverse=True)
+        if not wheels:
+            return
+        version = wheels[0].name.split("-")[1]
+        if _ver_tuple(version) > _ver_tuple(package_version("yt-dlp")):
+            sys.path.insert(0, str(wheels[0]))
+            YTDLP_ACTIVE = version
+    except Exception:                               # noqa: BLE001
+        pass
+
+
+use_updated_ytdlp()
+
+
+def _saved_ytdlp():
+    wheels = sorted(YTDLP_DIR.glob("yt_dlp-*.whl"), key=lambda p: _ver_tuple(p.name.split("-")[1]), reverse=True)
+    return wheels[0] if wheels else None
+
+
+def fetch_latest_ytdlp():
+    """Save the newest yt-dlp from PyPI if it is newer than the one in use. Returns its version, or '' when
+    already up to date. Raises when the update server can't be reached."""
+    import hashlib
+    raw = fetch_bytes("https://pypi.org/pypi/yt-dlp/json", timeout=20)
+    if not raw:
+        raise RuntimeError("Could not reach the update server.")
+    meta = json.loads(raw)
+    latest = meta["info"]["version"]
+    saved = _saved_ytdlp()
+    have = max(_ver_tuple(package_version("yt-dlp")), _ver_tuple(saved.name.split("-")[1]) if saved else ())
+    if _ver_tuple(latest) <= have:
+        return ""
+    wheel = next(u for u in meta["urls"] if u["packagetype"] == "bdist_wheel")
+    data = fetch_bytes(wheel["url"], timeout=120)
+    if not data or hashlib.sha256(data).hexdigest() != wheel["digests"]["sha256"]:
+        raise RuntimeError("The download was incomplete.")
+    YTDLP_DIR.mkdir(parents=True, exist_ok=True)
+    target = YTDLP_DIR / wheel["filename"]
+    part = target.with_suffix(".part")
+    part.write_bytes(data)
+    part.replace(target)
+    for old in YTDLP_DIR.glob("yt_dlp-*.whl"):
+        if old != target:
+            old.unlink(missing_ok=True)
+    return latest
+
+
+def activate_ytdlp_wheel():
+    """Start using the newest saved yt-dlp right now, no restart. Only call it when no download or link check
+    is running, because the old copy is dropped from memory. Returns True when it switched."""
+    global YTDLP_ACTIVE
+    import importlib
+    saved = _saved_ytdlp()
+    if not saved:
+        return False
+    version = saved.name.split("-")[1]
+    if _ver_tuple(version) <= _ver_tuple(package_version("yt-dlp")):
+        return False
+    sys.path.insert(0, str(saved))
+    for name in [n for n in sys.modules if n == "yt_dlp" or n.startswith("yt_dlp.")]:
+        del sys.modules[name]
+    importlib.invalidate_caches()
+    YTDLP_ACTIVE = version
+    return True
+
+
+_last_heal = None                                   # when a download last tried to repair itself
+
+
+def find_ffmpeg() -> str | None:
+    """Bundled FFmpeg first, then the one DocuHalo downloaded itself, then one installed on the PC."""
+    for folder in (Path(resource_path("")), TOOLS_DIR / "ffmpeg"):
+        candidate = folder / "ffmpeg.exe"
+        if candidate.is_file() and (folder / "ffprobe.exe").is_file():
+            return str(candidate)
+    return shutil.which("ffmpeg")
+
+
+def download_ffmpeg(progress) -> None:
+    """Download FFmpeg (Gyan essentials build) into TOOLS_DIR. progress(fraction or None, text)."""
+    import urllib.request
+    import zipfile
+    dest = TOOLS_DIR / "ffmpeg"
+    dest.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.gettempdir()) / "docuhalo_ffmpeg.zip"
+    try:
+        req = urllib.request.Request(FFMPEG_URL, headers={"User-Agent": "DocuHalo"})
+        with urllib.request.urlopen(req, timeout=30) as resp, open(tmp, "wb") as out:
+            total, done = int(resp.headers.get("Content-Length") or 0), 0
+            while True:
+                chunk = resp.read(1 << 20)
+                if not chunk:
+                    break
+                out.write(chunk)
+                done += len(chunk)
+                progress(done / total * 0.92 if total else None,
+                         "One-time setup: downloading the audio & video converter...\n"
+                         + (f"{done >> 20} MB of {total >> 20} MB ({int(done / total * 100)}%). "
+                            "DocuHalo keeps it, so this happens only once." if total else f"{done >> 20} MB downloaded."))
+        progress(0.95, "Almost done: unpacking the converter...")
+        with zipfile.ZipFile(tmp) as z:
+            for info in z.infolist():
+                name = Path(info.filename).name.lower()
+                if name in ("ffmpeg.exe", "ffprobe.exe"):
+                    part = dest / (name + ".part")
+                    with z.open(info) as src, open(part, "wb") as target:
+                        shutil.copyfileobj(src, target)
+                    os.replace(part, dest / name)
+    finally:
+        tmp.unlink(missing_ok=True)
+    if not ((dest / "ffmpeg.exe").is_file() and (dest / "ffprobe.exe").is_file()):
+        raise RuntimeError("The download did not contain FFmpeg.")
+
+
+def winget_install(package_id: str) -> str:
+    """Install a program with winget. Returns '' on success or a short reason."""
+    winget = shutil.which("winget") if sys.platform == "win32" else None
+    if not winget:
+        return "winget was not found on this PC."
+    try:
+        proc = subprocess.run(
+            [winget, "install", "--id", package_id, "-e", "--silent",
+             "--accept-package-agreements", "--accept-source-agreements"],
+            capture_output=True, text=True, errors="replace", timeout=1800,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except Exception as exc:                        # noqa: BLE001
+        return str(exc)
+    return "" if proc.returncode == 0 else ((proc.stdout or "") + (proc.stderr or "")).strip()[-300:] or "The install did not finish."
+
+
 def ffmpeg_available() -> bool:
-    return shutil.which("ffmpeg") is not None
+    return find_ffmpeg() is not None
 
 
 def find_soffice() -> str | None:
@@ -182,6 +337,13 @@ def find_soffice() -> str | None:
 
 def find_tesseract() -> str | None:
     """Locate the free Tesseract OCR program (used for scanned PDFs)."""
+    # the copy bundled inside the .exe comes first (folder "tesseract" with its tessdata)
+    bundled = Path(resource_path("tesseract")) / "tesseract.exe"
+    if bundled.is_file():
+        tessdata = bundled.parent / "tessdata"
+        if tessdata.is_dir():
+            os.environ["TESSDATA_PREFIX"] = str(tessdata)   # child processes inherit this
+        return str(bundled)
     found = shutil.which("tesseract")
     if found:
         return found
@@ -252,6 +414,13 @@ def unique_path(path: Path) -> Path:
         i += 1
 
 
+def print_pdf(parent, path: Path) -> None:
+    """Open DocuHalo's own print window (preview + printer, copies and pages) for a PDF."""
+    dialog = PrintDialog(parent, path)              # raises ValueError for a password-protected PDF
+    dialog.exec()
+    dialog.deleteLater()
+
+
 def safe_name(name: str, default: str) -> str:
     name = re.sub(r'[<>:"/\\|?*]', "_", name.strip())
     return name or default
@@ -316,8 +485,9 @@ def open_pdf(fitz, path: Path):
     return doc
 
 
-NO_OFFICE_MSG = ("No Office converter found. Install LibreOffice (free, libreoffice.org) - or, "
-                 "for .docx files only, install Microsoft Word and run: pip install docx2pdf")
+NO_OFFICE_MSG = ("No Office converter found. Office \u2192 PDF needs LibreOffice (free). "
+                 "Click \"Install LibreOffice\" below, or get it from libreoffice.org. "
+                 "For .docx files only, Microsoft Word with: pip install docx2pdf also works.")
 
 
 # --------------------------------------------------------------------------- #
@@ -362,6 +532,124 @@ def parse_clock(text):
     for part in text.split(":"):
         seconds = seconds * 60 + float(part)
     return seconds
+
+
+def draw_page_marks(fitz, page, index: int, total: int, o: dict) -> None:
+    """Page number, header and footer on one page; two of them never print on top of each other."""
+    size, margin = o["size"], 30
+    last = o["start"] + total - 1
+    pattern = {"1": "{n}", "Page 1": "Page {n}", "1 of 10": "{n} of {last}",
+               "Page 1 of 10": "Page {n} of {last}"}.get(o["format"])
+
+    def plain(text):                                # the built-in font only knows Western letters
+        return text.encode("latin-1", "replace").decode("latin-1")
+
+    w, h = page.rect.width, page.rect.height
+    wanted = []                                     # (text, band, align)
+    if o["header"]:
+        wanted.append((plain(o["header"]), "Top", o["header_align"].lower()))
+    if o["footer"]:
+        wanted.append((plain(o["footer"]), "Bottom", o["footer_align"].lower()))
+    if pattern and not (o["skip_first"] and index == 0):
+        band, _, align = o["pos"].partition(" ")
+        wanted.append((pattern.format(n=o["start"] + index, last=last), band, align))
+    placed = []                                     # (band, left, right, level)
+    for text, band, align in wanted:
+        length = fitz.get_text_length(text, fontname="helv", fontsize=size)
+        x = margin if align == "left" else (w - margin - length if align == "right" else (w - length) / 2)
+        level = 0
+        while any(b == band and lv == level and x < r and x + length > l for b, l, r, lv in placed):
+            level += 1                              # something is already there: use the next line
+        placed.append((band, x, x + length, level))
+        y = margin + size + level * (size + 4) if band == "Top" else h - margin - level * (size + 4)
+        page.insert_text(fitz.Point(x, y), text, fontname="helv", fontsize=size, color=(0.25, 0.25, 0.25))
+
+
+def number_pdf_file(path: Path, o: dict) -> None:
+    """Add page numbers (and header/footer) to a finished PDF, in place."""
+    fitz = import_pymupdf()
+    doc = open_pdf(fitz, path)
+    temp = path.with_name(path.stem + ".numbering.tmp")
+    try:
+        for i, page in enumerate(doc):
+            if page.rotation and hasattr(page, "remove_rotation"):
+                page.remove_rotation()              # so "top" and "bottom" match what you see
+            draw_page_marks(fitz, page, i, doc.page_count, o)
+        doc.save(str(temp), garbage=3, deflate=True)
+    finally:
+        doc.close()
+    os.replace(temp, path)
+
+
+class MarksPanel:
+    """Page numbers, plus an optional header and footer.
+    full=True is the whole set (Watermark tool); full=False is the small "add page numbers" choice
+    on Merge, Images -> PDF and Office -> PDF."""
+    NONE = "No page numbers"
+    FORMATS = ["Page 1 of 10", "1 of 10", "Page 1", "1"]
+    POSITIONS = ["Bottom center", "Bottom right", "Bottom left", "Top center", "Top right", "Top left"]
+
+    def __init__(self, full: bool, on_change):
+        from PySide6.QtWidgets import QSpinBox
+        self.full = full
+        self.format = combo(self.FORMATS + ([self.NONE] if full else []))
+        if full:
+            self.format.setCurrentText(self.NONE)
+        self.pos = PositionPicker(self.POSITIONS)
+        self.skip = CheckBox("Don't number the first page (for a cover)")
+        changed = [self.format.currentTextChanged, self.pos.currentTextChanged, self.skip.toggled]
+        if full:
+            self.start = Stepper(1, 9999)
+            self.size = Segmented(["Small", "Medium", "Large"])
+            self.size.set_value("Medium")
+            self.header = line_edit("e.g. your company or the report title")
+            self.footer = line_edit("e.g. CONFIDENTIAL")
+            self.header_align = Segmented(["Left", "Center", "Right"])
+            self.header_align.set_value("Center")
+            self.footer_align = Segmented(["Left", "Center", "Right"])
+            self.footer_align.set_value("Left")
+            header_row = boxed(QHBoxLayout, stacked("HEADER  ·  top of every page", self.header),
+                               stacked("ALIGN", self.header_align), spacing=16)
+            footer_row = boxed(QHBoxLayout, stacked("FOOTER  ·  bottom of every page", self.footer),
+                               stacked("ALIGN", self.footer_align), spacing=16)
+            header_row.layout().setStretch(0, 1)
+            footer_row.layout().setStretch(0, 1)
+            left = boxed(QVBoxLayout, stacked("STYLE", self.format),
+                         boxed(QHBoxLayout, stacked("START AT", self.start), stacked("SIZE", self.size), 1, spacing=20),
+                         self.skip, 1, spacing=12)
+            self.numbers_box = boxed(QHBoxLayout, left, stacked("POSITION", self.pos), spacing=28)
+            self.numbers_box.layout().setStretch(0, 1)
+            self.hf_box = boxed(QVBoxLayout, header_row, footer_row, spacing=12)
+            self.frame = self.numbers_box
+            changed += [self.header.textChanged, self.footer.textChanged]
+        else:
+            self.enable = CheckBox("Add page numbers to the finished PDF")
+            for w in (self.format, self.pos, self.skip):
+                w.setEnabled(False)
+            self.enable.toggled.connect(lambda on: [w.setEnabled(on) for w in (self.format, self.pos, self.skip)])
+            left = boxed(QVBoxLayout, stacked("LOOKS LIKE", self.format), self.skip, 1, spacing=12)
+            row = boxed(QHBoxLayout, left, stacked("POSITION", self.pos), spacing=28)
+            row.layout().setStretch(0, 1)
+            self.frame = boxed(QVBoxLayout, self.enable, row, spacing=14)
+            changed.append(self.enable.toggled)
+        for signal in changed:
+            signal.connect(lambda *_a: on_change())
+
+    def options(self):
+        """What to add, or None when nothing is chosen."""
+        header = footer = ""
+        if self.full:
+            header, footer = self.header.text().strip(), self.footer.text().strip()
+            if self.format.currentText() == self.NONE and not (header or footer):
+                return None
+        elif not self.enable.isChecked():
+            return None
+        return {"format": self.format.currentText(), "pos": self.pos.currentText(),
+                "start": self.start.value() if self.full else 1, "skip_first": self.skip.isChecked(),
+                "size": {"Small": 9, "Medium": 11, "Large": 14}[self.size.currentText()] if self.full else 11,
+                "header": header, "footer": footer,
+                "header_align": self.header_align.currentText() if self.full else "Center",
+                "footer_align": self.footer_align.currentText() if self.full else "Left"}
 
 
 class DocOps:
@@ -614,7 +902,7 @@ class DocOps:
     def mediaconv(job, report):
         """Audio and video conversion with FFmpeg: to MP3, M4A or MP4, with an optional start and end."""
         src, opts = job["files"][0], job["opts"]
-        ffmpeg = shutil.which("ffmpeg")
+        ffmpeg = find_ffmpeg()
         if not ffmpeg:
             raise ValueError("This needs FFmpeg:\nwinget install Gyan.FFmpeg")
         kind = opts["fmt"]
@@ -816,7 +1104,7 @@ class DocOps:
     def watermark(job, report):
         fitz = import_pymupdf()
         src, opts = job["files"][0], job["opts"]
-        text, numbers = opts["text"], opts["numbers"]
+        text, marks = opts["text"], opts.get("marks")
         doc = open_pdf(fitz, src)
         try:
             out = unique_path(job["out_dir"] / f"{src.stem}_stamped.pdf")
@@ -847,11 +1135,8 @@ class DocOps:
                     x = (w - lw) / 2 if where == "Center" else gap if "left" in where else w - lw - gap
                     y = (h - lh) / 2 if where == "Center" else gap if "Top" in where else h - lh - gap
                     page.insert_image(fitz.Rect(x, y, x + lw, y + lh), stream=data, keep_proportion=True)
-                if numbers:
-                    mark = f"{i + 1} of {total}"
-                    length = fitz.get_text_length(mark, fontname="helv", fontsize=10)
-                    page.insert_text(fitz.Point((w - length) / 2, h - 24), mark,
-                                     fontname="helv", fontsize=10, color=(0.25, 0.25, 0.25))
+                if marks:
+                    draw_page_marks(fitz, page, i, total, marks)
                 report((i + 1) / total, f"Stamping page {i + 1} of {total}...")
             doc.save(str(out), garbage=3, deflate=True)
         finally:
@@ -978,7 +1263,7 @@ TOOLS = [
          exts=IMG_TOOL_EXTS, types=_types("Images", IMG_TOOL_EXTS)),
     dict(key="mediaconv", icon="M", title="Audio & Video", tag="To MP3, cut a clip",
          action="Convert", label="AUDIO OR VIDEO", accepts="audio or video files",
-         desc="Turn a video into MP3, convert between formats, or cut out a clip. Needs FFmpeg.",
+         desc="Turn a video into MP3, convert between formats, or cut out a clip.",
          exts=MEDIA_EXTS, types=_types("Audio and video", MEDIA_EXTS)),
     dict(key="office2pdf", icon="O", title="Office → PDF", tag="Word, Excel, PPT",
          action="Convert to PDF", label="DOCUMENT", accepts="a Word, Excel, PowerPoint or text file",
@@ -989,9 +1274,9 @@ TOOLS = [
          action="Create PDF", label="IMAGES (in page order)", accepts="image files",
          desc="Combine one or more images into a single PDF.",
          exts=IMG_EXTS, types=_types("Images", IMG_EXTS), multi=True, default_name="images.pdf"),
-    dict(key="watermark", icon="◈", title="Watermark", tag="Logo, text",
+    dict(key="watermark", icon="◈", title="Watermark & Numbers", tag="Logo, text, page numbers",
          action="Apply to PDF", label="PDF FILE", accepts="a PDF file",
-         desc="Stamp your logo or text such as DRAFT on every page, and add page numbers.",
+         desc="Stamp your logo or text such as DRAFT on every page, and add page numbers, a header and a footer.",
          exts=(".pdf",), types=PDF_TYPES),
     dict(key="sign", icon="S", title="Sign PDF", tag="Add signature",
          action="Open signing window", label="PDF FILE", accepts="a PDF file",
@@ -1023,6 +1308,70 @@ TOOLS = [
          exts=(".pdf",), types=PDF_TYPES),
 ]
 TOOL_BY_KEY = {t["key"]: t for t in TOOLS}
+
+# which tool to suggest first when a file is dropped on the wrong one
+SUGGEST_ORDER = ["office2pdf", "img2pdf", "imgtools", "mediaconv", "compress", "pdf2word", "merge", "watermark",
+                 "split", "pdf2txt", "pdf2img", "pdf2xlsx", "pdf2ppt", "protect", "sign"]
+KIND_WORDS = {".pdf": "PDF", ".doc": "Word file", ".docx": "Word file", ".xls": "Excel file", ".xlsx": "Excel file",
+              ".ppt": "PowerPoint file", ".pptx": "PowerPoint file", ".jpg": "picture", ".jpeg": "picture",
+              ".png": "picture", ".webp": "picture", ".gif": "picture", ".bmp": "picture", ".svg": "picture",
+              ".mp3": "audio file", ".wav": "audio file", ".m4a": "audio file", ".mp4": "video", ".mkv": "video",
+              ".mov": "video", ".avi": "video"}
+
+
+def friendly_error(exc):
+    """Turn a technical error into plain words. Returns (message, fix) where fix is
+    'unlock', 'retry', 'folder', 'open' or None: the button to offer."""
+    text = (str(exc) or type(exc).__name__).strip()
+    low = text.lower()
+    if re.search(r"encrypt|decrypt|password|authenticat|needs pass", low):
+        return "This PDF is locked with a password, so DocuHalo can't open it yet.", "unlock"
+    if isinstance(exc, PermissionError) or re.search(r"permission denied|used by another process|being used", low):
+        return ("DocuHalo can't use this file or folder right now. It may be open in another program. "
+                "Close it, then try again."), "retry"
+    if getattr(exc, "errno", None) == 28 or "no space left" in low:
+        return "There isn't enough free space to save the result. Free some space or choose another folder.", "folder"
+    if re.search(r"getaddrinfo|timed out|urlopen|network is unreachable|connection (refused|reset|aborted)", low):
+        return "There is no internet connection, or it is too slow. Check it, then try again.", "retry"
+    if isinstance(exc, (ValueError, RuntimeError)) and not re.search(r"cannot open|failed to open|filedataerror|no objects|broken|damaged|not a pdf|corrupt", low):
+        return text, None                           # the app's own message is already in plain words
+    if re.search(r"not a pdf|broken|damaged|no objects found|cannot open|failed to open|filedataerror|corrupt|eof", low):
+        return ("This file looks damaged, or it isn't a real file of this type. "
+                "Try opening it on its own first to check it works."), "open"
+    return f"Something went wrong with this file.\nDetails: {text[:300]}", "retry"
+
+
+def friendly_download_error(text):
+    """Plain-words reason for a failed download: 'headline\nadvice', or '' when we don't recognise it."""
+    low = text.lower()
+    if "facebook" in low and re.search(r"no video found|cannot parse|unable to extract|login|logged.in|cookies", low):
+        return ("This Facebook video can't be downloaded.\n"
+                "Open the link in a private browser window. If it doesn't play without logging in, "
+                "DocuHalo can't get it either.")
+    rules = [
+        (r"\b403\b|forbidden",
+         "The website refused to send this video (error 403).\n"
+         "DocuHalo already checked for a newer downloader. If this keeps happening, "
+         "the website is blocking this video. Try again later."),
+        (r"no video found|there is no video|no video formats",
+         "No video was found at this link.\nMake sure the post has a video that anyone can watch without logging in."),
+        (r"sign in|log in|login required|private video|members.only|confirm your age|age.restricted",
+         "This video needs you to sign in.\nDocuHalo can only download videos that anyone can watch."),
+        (r"429|too many requests",
+         "The website is busy.\nIt is limiting requests right now. Wait a few minutes, then try again."),
+        (r"unsupported url",
+         "This link isn't supported.\nMake sure you copied the whole link of one video."),
+        (r"video unavailable|has been removed|not available|http error 404|does not exist",
+         "This video is not available.\nIt may have been removed or made private."),
+        (r"getaddrinfo|timed out|network is unreachable|urlopen|connection (refused|reset|aborted)",
+         "No internet connection.\nCheck your connection, then try again."),
+        (r"no space left",
+         "Not enough free space.\nFree some space or choose another folder."),
+    ]
+    for pattern, message in rules:
+        if re.search(pattern, low):
+            return message
+    return ""
 TOOL_BY_KEY["pdf2txt"].update(exts=(".pdf",) + IMG_EXTS, accepts="a PDF or image",
                               types=_types("PDFs and images", (".pdf",) + IMG_EXTS))
 # These convert many files in one go: each file gets its own result.
@@ -1124,7 +1473,7 @@ QPushButton#quiet {{ color: {muted}; font-weight: bold; min-height: 34px; paddin
 QPushButton#quiet:hover {{ color: {text}; border-color: {accent}; }}
 QPushButton#tab:hover {{ color: {text}; }}
 QPushButton#tab:checked {{ color: {text}; background: {soft}; }}
-QPushButton#seg {{ border: none; font-weight: bold; font-size: 13px; min-height: 32px; }}
+QPushButton#seg {{ border: none; font-weight: bold; font-size: 13px; min-height: 36px; }}
 QPushButton#seg:checked {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 {accent2}, stop:1 {accent}); color: white; }}
 QProgressBar {{ background: {border}; border: none; border-radius: 4px; max-height: 8px; min-height: 8px; }}
 QProgressBar::chunk {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 {accent2}, stop:1 {accent}); border-radius: 4px; }}
@@ -1142,6 +1491,25 @@ QSlider::sub-page:horizontal {{ background: {accent}; border-radius: 3px; }}
 QSlider::handle:horizontal {{ background: white; border: 2px solid {accent}; width: 14px; height: 14px;
     margin: -6px 0; border-radius: 9px; }}
 QToolTip {{ background: {card}; color: {text}; border: 1px solid {border}; padding: 6px 8px; }}
+QSlider {{ min-height: 28px; }}
+#sect {{ background: {card}; border: 1px solid {border}; border-radius: 16px; }}
+#badge {{ background: {soft}; border-radius: 10px; }}
+#sectTitle {{ font-size: 15px; font-weight: bold; }}
+#hint {{ color: {muted}; font-size: 13px; }}
+#rule {{ background: {border}; min-height: 1px; max-height: 1px; border: none; }}
+#howto {{ background: {input}; border: 1px solid {border}; border-radius: 16px; }}
+#stepnum {{ background: {accent}; color: white; border-radius: 11px; font-weight: bold; font-size: 12px; }}
+#pager {{ background: {input}; border: 1px solid {border}; border-radius: 22px; }}
+QPushButton#navbtn {{ background: {card}; border: 1px solid {border}; border-radius: 17px; padding: 0;
+    min-width: 34px; max-width: 34px; min-height: 34px; max-height: 34px; font-size: 24px; font-weight: bold; padding-bottom: 3px; }}
+QPushButton#navbtn:hover {{ border-color: {accent}; color: {accent}; background: {soft}; }}
+QPushButton#navbtn:disabled {{ background: transparent; border-color: transparent; color: {border}; }}
+#stepper {{ background: {input}; border: 1px solid {border}; border-radius: 12px; }}
+#stepper QSpinBox, #stepper QLineEdit {{ background: transparent; border: none; min-height: 0; padding: 0;
+    selection-background-color: transparent; selection-color: {text}; }}
+QPushButton#step {{ border: none; border-radius: 10px; padding: 0; min-width: 30px; max-width: 30px;
+    min-height: 30px; max-height: 30px; font-size: 17px; font-weight: bold; color: {muted}; }}
+QPushButton#step:hover {{ background: {soft}; color: {accent}; }}
 QScrollBar::add-line, QScrollBar::sub-line, QScrollBar::add-page, QScrollBar::sub-page {{ background: none; height: 0; }}
 """
 
@@ -1161,8 +1529,12 @@ def is_dark(mode: str) -> bool:
 
 
 def accent_glow() -> str:
-    """The second gradient color: the accent pulled toward the cyan of the logo ring."""
-    return mix(ACCENT, "#06b6d4", 0.6).name()
+    """The second gradient color: the accent nudged along the colour wheel, so every accent
+    (orange, teal, pink...) gets a clean gradient with readable white text, never a muddy one."""
+    h, s, l, _a = QColor(ACCENT).getHslF()
+    if h < 0:                                       # a grey accent has no hue to shift
+        return mix(ACCENT, "#ffffff", 0.25).name()
+    return QColor.fromHslF((h - 0.045) % 1.0, s, max(0.40, l - 0.02)).name()
 
 
 def apply_theme(dark: bool, accent: str, follow_system: bool = False):
@@ -1299,13 +1671,24 @@ ICON_LINES = {
 }
 
 
+ICON_LINES.update({
+    "text": [[(5, 5), (19, 5)], [(12, 5), (12, 19)], [(9, 19), (15, 19)]],
+    "hash": [[(9, 4), (7, 20)], [(17, 4), (15, 20)], [(4, 9), (20, 9)], [(3, 15), (19, 15)]],
+    "header": [[(4, 4), (20, 4), (20, 20), (4, 20), (4, 4)], [(4, 9), (20, 9)]],
+    "move": [[(12, 3), (12, 21)], [(3, 12), (21, 12)], [(9, 6), (12, 3), (15, 6)], [(9, 18), (12, 21), (15, 18)],
+             [(6, 9), (3, 12), (6, 15)], [(18, 9), (21, 12), (18, 15)]],
+    "bulb": [[(9, 17), (9, 15), (7, 13), (6, 10), (7, 6), (10, 4), (14, 4), (17, 6), (18, 10), (17, 13), (15, 15),
+              (15, 17), (9, 17)], [(10, 20.5), (14, 20.5)]],
+})
+
+
 def draw_icon(p, key, rect, color):
     p.save()
     p.translate(rect.x(), rect.y())
     p.scale(rect.width() / 24, rect.height() / 24)
     p.setPen(QPen(color, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
     p.setBrush(Qt.BrushStyle.NoBrush)
-    for line in ICON_LINES[key]:
+    for line in ICON_LINES.get(key, []):          # an unknown icon draws nothing instead of breaking the button
         for start, end in zip(line, line[1:]):
             p.drawLine(QPointF(*start), QPointF(*end))
     if key == "pdf2img":
@@ -1721,6 +2104,211 @@ class Segmented(QFrame):
         for b in self.group.buttons():
             b.setChecked(b.text() == value)
 
+    # The same names a drop-down has, so a Segmented can stand in for a combo box.
+    @property
+    def currentTextChanged(self):
+        return self.changed
+
+    def currentText(self):
+        return self.value()
+
+    def setCurrentText(self, value):
+        self.set_value(value)
+
+    def setCurrentIndex(self, index):
+        self.group.buttons()[index].setChecked(True)
+
+
+class BadgeIcon(QWidget):
+    """A soft rounded square with one of our line icons inside."""
+
+    def __init__(self, key, size=36):
+        super().__init__()
+        self.key = key
+        self.setFixedSize(size, size)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(C["soft"]))
+        p.drawRoundedRect(self.rect(), 11, 11)
+        draw_icon(p, self.key, QRectF(self.rect()).adjusted(8, 8, -8, -8), QColor(ACCENT))
+
+
+class PositionPicker(QWidget):
+    """A tiny page with dots. Click the dot where the logo or number should go."""
+    changed = Signal(str)
+    SPOTS = {"Top left": (0, 0), "Top center": (0.5, 0), "Top right": (1, 0), "Center": (0.5, 0.5),
+             "Bottom left": (0, 1), "Bottom center": (0.5, 1), "Bottom right": (1, 1)}
+    PAGE_H = 124
+
+    def __init__(self, choices):
+        super().__init__()
+        self.choices, self.index, self.hover = list(choices), 0, -1
+        self.setFixedSize(104, self.PAGE_H + 24)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+
+    @property
+    def currentTextChanged(self):
+        return self.changed
+
+    def currentText(self):
+        return self.choices[self.index]
+
+    def currentIndex(self):
+        return self.index
+
+    def setCurrentIndex(self, index):
+        if 0 <= index < len(self.choices) and index != self.index:
+            self.index = index
+            self.update()
+            self.changed.emit(self.currentText())
+
+    def setCurrentText(self, text):
+        if text in self.choices:
+            self.setCurrentIndex(self.choices.index(text))
+
+    def _page(self):
+        return QRectF(1, 1, self.width() - 2, self.PAGE_H - 2)
+
+    def _spot(self, name):
+        fx, fy = self.SPOTS[name]
+        area = self._page().adjusted(15, 15, -15, -15)
+        return QPointF(area.left() + fx * area.width(), area.top() + fy * area.height())
+
+    def _nearest(self, pos):
+        best, where = 22.0, -1
+        for i, name in enumerate(self.choices):
+            d = (self._spot(name) - pos).manhattanLength()
+            if d < best:
+                best, where = d, i
+        return where
+
+    def mouseMoveEvent(self, event):
+        hover = self._nearest(event.position())
+        if hover != self.hover:
+            self.hover = hover
+            self.setToolTip(self.choices[hover] if hover >= 0 else "")
+            self.update()
+
+    def leaveEvent(self, event):
+        self.hover = -1
+        self.update()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self.isEnabled():
+            hit = self._nearest(event.position())
+            if hit >= 0:
+                self.setCurrentIndex(hit)
+
+    def keyPressEvent(self, event):
+        step = {Qt.Key.Key_Left: -1, Qt.Key.Key_Up: -1, Qt.Key.Key_Right: 1, Qt.Key.Key_Down: 1}.get(event.key())
+        if step:
+            self.setCurrentIndex((self.index + step) % len(self.choices))
+        else:
+            super().keyPressEvent(event)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setOpacity(1.0 if self.isEnabled() else 0.4)
+        page = self._page()
+        p.setPen(QPen(QColor(C["border"]), 1.5))
+        p.setBrush(QColor(C["input"]))
+        p.drawRoundedRect(page, 10, 10)
+        p.setPen(QPen(QColor(C["border"]), 3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        for fy, fw in ((0.30, 0.62), (0.38, 0.5), (0.62, 0.56), (0.70, 0.4)):      # pretend text lines
+            y, x = page.top() + page.height() * fy, page.left() + page.width() * 0.2
+            p.drawLine(QPointF(x, y), QPointF(x + page.width() * fw, y))
+        for i, name in enumerate(self.choices):
+            c = self._spot(name)
+            if i == self.index:
+                glow = QColor(ACCENT)
+                glow.setAlpha(55)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(glow)
+                p.drawEllipse(c, 13, 13)
+                p.setBrush(QColor(ACCENT))
+                p.drawEllipse(c, 8, 8)
+                p.setBrush(QColor("white"))
+                p.drawEllipse(c, 3, 3)
+            else:
+                hot = i == self.hover and self.isEnabled()
+                p.setPen(QPen(QColor(ACCENT if hot else C["muted"]), 1.6))
+                p.setBrush(QColor(C["card"]))
+                p.drawEllipse(c, 6, 6)
+        p.setOpacity(1.0 if self.isEnabled() else 0.4)
+        p.setPen(QColor(C["muted"]))
+        p.drawText(QRectF(0, self.PAGE_H + 2, self.width(), 20), Qt.AlignmentFlag.AlignCenter, self.currentText())
+
+
+class Stepper(QFrame):
+    """A number box with round - and + buttons (replaces the tiny default spin box)."""
+
+    def __init__(self, low, high, value=1):
+        super().__init__()
+        from PySide6.QtWidgets import QSpinBox
+        self.setObjectName("stepper")
+        self.setFixedHeight(44)
+        self.spin = QSpinBox()
+        self.spin.setRange(low, high)
+        self.spin.setValue(value)
+        self.spin.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
+        self.spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.spin.setFixedWidth(56)
+        self.spin.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(6, 0, 6, 0)
+        lay.setSpacing(2)
+        lay.addWidget(button("\u2212", lambda: self._step(-1), "step"))
+        lay.addWidget(self.spin)
+        lay.addWidget(button("+", lambda: self._step(1), "step"))
+
+    def _step(self, n):
+        self.spin.stepBy(n)
+        self.spin.lineEdit().deselect()             # stepping must not leave the number highlighted
+
+    def value(self):
+        return self.spin.value()
+
+    def setValue(self, value):
+        self.spin.setValue(value)
+
+
+def nav_button(glyph, tip, slot):
+    """Round arrow button for stepping through pages."""
+    b = button(glyph, slot, "navbtn")
+    b.setToolTip(tip)
+    return b
+
+
+def pager(prev, count, nxt):
+    """One pill that holds  (<)  Page 3 of 12  (>)."""
+    count.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    count.setMinimumWidth(120)
+    return boxed(QHBoxLayout, prev, count, nxt, name="pager", spacing=4, margins=(5, 4, 5, 4))
+
+
+def section(icon, title, hint, *widgets, right=None):
+    """A bordered card: round icon, a title, one line of help, then the controls."""
+    hint_label = hint if isinstance(hint, QLabel) else label(hint, "hint", wrap=True)
+    if isinstance(hint, QLabel):
+        hint_label.setObjectName("hint")
+        hint_label.setWordWrap(True)
+    head = boxed(QHBoxLayout, BadgeIcon(icon), boxed(QVBoxLayout, label(title, "sectTitle"), hint_label, spacing=1),
+                 *([1, right] if right else []), spacing=12)
+    head.layout().setStretch(1, 1)
+    return boxed(QVBoxLayout, head, *widgets, name="sect", spacing=14, margins=(18, 16, 18, 18))
+
+
+def rule():
+    line = QFrame()
+    line.setObjectName("rule")
+    return line
+
 
 class Tile(QAbstractButton):
     """Tool card. Colours are read while painting, so a theme change can never leave it stale."""
@@ -1928,11 +2516,17 @@ class BasePage(SmoothScroll):
         self.primary_btn = button(primary_text, primary_cmd, "primary")
         self.openfile_btn = button("Open file", lambda: open_path(self.result_path), "tall")
         self.open_btn = button("Open folder", lambda: open_path(self.result_dir), "tall")
+        self.print_btn = button("Print", self._print_result, "tall")    # only for finished PDFs
+        self.print_btn.hide()
+        self.again_btn = button("Do another", self._do_another, "tall")
+        self.fix_btn = button("Try again", self._do_fix, "accent")
+        self._fix_kind = None
         widgets = [self.primary_btn]
         if cancel_cmd:
             self.cancel_btn = button("Cancel", cancel_cmd, "tall")
             widgets.append(self.cancel_btn)
-        self.inner.addWidget(boxed(QHBoxLayout, *widgets, self.openfile_btn, self.open_btn, 1, spacing=10))
+        self.inner.addWidget(boxed(QHBoxLayout, *widgets, self.fix_btn, self.openfile_btn, self.print_btn, self.open_btn, self.again_btn, 1,
+                                   spacing=10))
         self.need_label = label("", "muted", wrap=True)     # says what's still missing
         self.need_label.hide()
         self.inner.addWidget(self.need_label)
@@ -1949,6 +2543,9 @@ class BasePage(SmoothScroll):
                                 name="status", spacing=10, margins=(14, 12, 14, 12))
         self.status_box.layout().setStretch(1, 1)
         self.inner.addWidget(self.status_box)
+        self.install_btn = button("Install LibreOffice", self._install_libreoffice, "accent")
+        self.install_btn.hide()                     # shown only when Office -> PDF has no converter
+        self.inner.addWidget(boxed(QHBoxLayout, self.install_btn, 1))
         self.reset_footer()
 
     def missing_input(self) -> str:
@@ -1963,7 +2560,9 @@ class BasePage(SmoothScroll):
             self.primary_btn.setEnabled(not need)
 
     def reset_footer(self):
-        for w in (self.progress, self.status_box, self.open_btn, self.openfile_btn, self.cancel_btn):
+        for w in (self.progress, self.status_box, self.open_btn, self.openfile_btn, self.cancel_btn,
+                  getattr(self, "install_btn", None), getattr(self, "print_btn", None),
+                  getattr(self, "again_btn", None), getattr(self, "fix_btn", None)):
             if w:
                 w.hide()
 
@@ -1986,6 +2585,8 @@ class BasePage(SmoothScroll):
         self.primary_btn.setText("Working...")
         self.open_btn.hide()
         self.openfile_btn.hide()
+        self.print_btn.hide()
+        self.install_btn.hide()
         if self.cancel_btn:
             self.cancel_btn.show()
         restyle(self.progress, "done", False)
@@ -2012,7 +2613,50 @@ class BasePage(SmoothScroll):
         self.bar_anim.setEndValue(round(max(0.0, min(1.0, fraction)) * 1000))
         self.bar_anim.start()
 
-    def finish(self, ok, message, result=None, title=""):
+    FIX_TEXT = {"unlock": "Unlock this PDF", "retry": "Try again", "folder": "Choose another folder",
+                "open": "Open the file"}
+
+    def _do_another(self):
+        """After a finished job: clear the page so the next one starts fresh."""
+        self.reset_footer()
+        self.clear_inputs()
+        self.refresh_ready()
+
+    def clear_inputs(self):
+        pass
+
+    def _do_fix(self):
+        kind, self._fix_kind = self._fix_kind, None
+        self.fix_btn.hide()
+        inputs = getattr(self, "_last_inputs", [])
+        if kind == "retry":
+            self._start()
+        elif kind == "folder":
+            self.browse_folder(self.out_edit)
+            self.set_status("Now click the button again to save there.")
+        elif kind == "open" and inputs:
+            open_path(str(inputs[0]))
+        elif kind == "unlock" and inputs:
+            self.select_tool("unlock")
+            self._take_files([Path(p) for p in inputs][:1])
+            self.set_status("Type the PDF's password below, then click Unlock PDF.")
+
+    @staticmethod
+    def _size_line(result):
+        """'1.8 MB' for a file, '12 files, 4.1 MB' for a folder of results."""
+        try:
+            if result.is_dir():
+                n = sum(1 for f in result.iterdir() if f.is_file())
+                return f"{n} file{'s' if n != 1 else ''}, {fmt_size(result_size(result))}"
+            return fmt_size(result.stat().st_size)
+        except OSError:
+            return ""
+
+    def finish(self, ok, message, result=None, title="", fix=None):
+        if ok and result is not None and not re.search(r"\b(KB|MB|GB|bytes)\b", message):
+            size = self._size_line(Path(result))
+            if size:
+                message += f"\nSize: {size}"
         self.busy = False
         self.primary_btn.setText(self._primary_text)
         self.refresh_ready()
@@ -2024,6 +2668,12 @@ class BasePage(SmoothScroll):
         else:
             self.progress.hide()
         self.set_status(message, "ok" if ok else "err")
+        self._fix_kind = None if ok else fix
+        self.fix_btn.setVisible(bool(fix) and not ok)
+        if fix and not ok:
+            self.fix_btn.setText(self.FIX_TEXT[fix])
+        self.again_btn.setVisible(ok)
+        self.install_btn.setVisible(not ok and "No Office converter found" in message and not find_soffice())
         self.app.toast.popup(ok, (title or "Finished") if ok else message,
                              str(result) if ok and result is not None else "")
         if ok and result is not None:
@@ -2031,7 +2681,101 @@ class BasePage(SmoothScroll):
             self.result_dir, self.result_path = str(folder), str(result)
             self.open_btn.show()
             self.openfile_btn.setVisible(result.is_file())
+            self.print_btn.setVisible(result.is_file() and result.suffix.lower() == ".pdf")
             self.app.record(self.KIND, title, folder, result)
+
+    def _print_result(self):
+        path = Path(self.result_path)
+        try:
+            print_pdf(self.window(), path)
+        except Exception as exc:                    # noqa: BLE001
+            self.set_status(f"Could not open the print window ({exc}). The PDF was opened instead: "
+                            "press Ctrl+P there to print.", "err")
+            open_path(str(path))
+
+    # -- one-click LibreOffice install (Office -> PDF needs it) --
+    def _install_libreoffice(self):
+        self.install_btn.setEnabled(False)
+        self.install_btn.setText("Installing...")
+        self.primary_btn.setEnabled(False)
+        self.set_status("Installing LibreOffice. Windows may ask for permission: please click Yes. "
+                        "This can take a few minutes...")
+        threading.Thread(target=self._install_worker, daemon=True).start()
+
+    def _install_worker(self):
+        error = winget_install("TheDocumentFoundation.LibreOffice")
+        if find_soffice():
+            error = ""                              # winget may report an error even though it worked
+        self.ui(self._install_done, not error, error)
+
+    def _install_done(self, ok, error):
+        self.install_btn.setEnabled(True)
+        self.install_btn.setText("Install LibreOffice")
+        self.refresh_ready()
+        if ok:
+            self.install_btn.hide()
+            self.set_status("LibreOffice is installed. Click Convert to try again.", "ok")
+            self.app.toast.popup(True, "LibreOffice is installed.")
+        else:
+            self.set_status("LibreOffice could not be installed automatically.\n"
+                            f"{error}\nThe download page has been opened: install it, then try again.", "err")
+            import webbrowser
+            webbrowser.open("https://www.libreoffice.org/download/download-libreoffice/")
+
+    # -- tools that set themselves up the first time they are needed --
+    TOOLS_SETUP = {"ffmpeg": ("FFmpeg", lambda: ffmpeg_available()),
+                   "tesseract": ("Tesseract (text reader)", lambda: bool(find_tesseract()))}
+
+    def ensure_tool(self, name, then, required=True):
+        """Run then() now if the tool is there, else set it up first and then run it. No clicks needed."""
+        title, present = self.TOOLS_SETUP[name]
+        if present():
+            return then()
+        self._setup_then, self._setup_required = then, required
+        if name == "ffmpeg":
+            self.begin_busy("One-time setup: getting the audio & video converter (about 110 MB). "
+                            "DocuHalo keeps it, so this happens only once.")
+        else:
+            self.begin_busy("Setting up Tesseract for the first time. Windows may ask for permission: "
+                            "please click Yes. This takes a minute or two...")
+        if self.cancel_btn:
+            self.cancel_btn.hide()
+        threading.Thread(target=self._setup_worker, args=(name,), daemon=True).start()
+
+    def _setup_worker(self, name):
+        error = ""
+        try:
+            if name == "ffmpeg":
+                download_ffmpeg(lambda fraction, text: self.ui(self.apply_progress, fraction, text))
+            else:
+                error = winget_install("UB-Mannheim.TesseractOCR")
+                if find_tesseract():
+                    error = ""
+            if not error and not self.TOOLS_SETUP[name][1]():
+                error = "The setup did not finish."
+        except Exception as exc:                    # noqa: BLE001
+            error = str(exc) or type(exc).__name__
+        self.ui(self._setup_done, name, error)
+
+    def _setup_done(self, name, error):
+        self.busy = False
+        self.progress.hide()
+        self.primary_btn.setText(self._primary_text)
+        self.refresh_ready()
+        then, required = self._setup_then, self._setup_required
+        if not error:
+            return then()                           # carry on with what the person asked for
+        if not required:
+            return then()                           # e.g. video download: works without, just lower quality
+        title = self.TOOLS_SETUP[name][0]
+        if name == "ffmpeg":
+            self.finish(False, "The audio & video converter could not be downloaded. "
+                               f"Check your internet connection and try again.\n{error}")
+        else:
+            self.finish(False, f"{title} could not be set up automatically.\n{error}\n"
+                               "The download page has been opened: install it, then try again.")
+            import webbrowser
+            webbrowser.open("https://github.com/UB-Mannheim/tesseract/wiki")
 
     def browse_folder(self, edit):
         path = QFileDialog.getExistingDirectory(self, "Select output folder", edit.text())
@@ -2160,14 +2904,14 @@ class PageViewer(Dialog):
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.scroll.setWidget(self.page_label)
 
-        self.prev_btn = button("← Previous", lambda: self._go(-1))
-        self.next_btn = button("Next →", lambda: self._go(1))
+        self.prev_btn = nav_button("‹", "Previous page", lambda: self._go(-1))
+        self.next_btn = nav_button("›", "Next page", lambda: self._go(1))
         self.count = label("", "muted")
         lay = QVBoxLayout(self)
         lay.setContentsMargins(16, 14, 16, 14)
         lay.setSpacing(12)
         lay.addWidget(self.scroll, 1)
-        lay.addWidget(boxed(QHBoxLayout, self.prev_btn, self.count, self.next_btn, 1,
+        lay.addWidget(boxed(QHBoxLayout, pager(self.prev_btn, self.count, self.next_btn), 1,
                             button("Close", self.reject, "accent"), spacing=10))
         QShortcut(QKeySequence(Qt.Key.Key_Left), self, lambda: self._go(-1))
         QShortcut(QKeySequence(Qt.Key.Key_Right), self, lambda: self._go(1))
@@ -2209,14 +2953,14 @@ class ImageViewer(Dialog):
         self.picture = QLabel()
         self.picture.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.picture.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
-        self.prev_btn = button("← Previous", lambda: self._go(-1))
-        self.next_btn = button("Next →", lambda: self._go(1))
+        self.prev_btn = nav_button("‹", "Previous page", lambda: self._go(-1))
+        self.next_btn = nav_button("›", "Next page", lambda: self._go(1))
         self.count = label("", "muted")
         lay = QVBoxLayout(self)
         lay.setContentsMargins(16, 14, 16, 14)
         lay.setSpacing(12)
         lay.addWidget(self.picture, 1)
-        lay.addWidget(boxed(QHBoxLayout, self.prev_btn, self.count, self.next_btn, 1,
+        lay.addWidget(boxed(QHBoxLayout, pager(self.prev_btn, self.count, self.next_btn), 1,
                             button("Close", self.reject, "accent"), spacing=10))
         QShortcut(QKeySequence(Qt.Key.Key_Left), self, lambda: self._go(-1))
         QShortcut(QKeySequence(Qt.Key.Key_Right), self, lambda: self._go(1))
@@ -2251,6 +2995,199 @@ class ImageViewer(Dialog):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         QTimer.singleShot(0, self._render)
+
+
+class PrintDialog(Dialog):
+    """Print window made for DocuHalo: a preview of the pages on the left, printer choices on the right.
+    (The Windows print window says "This app doesn't support print preview" for apps like this one.)"""
+
+    def __init__(self, parent, path):
+        super().__init__(parent)
+        from PySide6.QtPrintSupport import QPrinterInfo
+        from PySide6.QtWidgets import QSpinBox
+        self.path = path
+        fitz = self.fitz = import_pymupdf()
+        self.doc = fitz.open(str(path))
+        if self.doc.needs_pass:
+            self.doc.close()
+            raise ValueError("This PDF is password protected.")
+        self.total, self.index = self.doc.page_count, 0
+        self.finished.connect(lambda _r: self.doc.close())
+        self.setWindowTitle(f"Print - {path.name}")
+        self.resize(980, 700)
+
+        # left: the page, one at a time
+        self.page_label = QLabel()
+        self.page_label.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setWidget(self.page_label)
+        self.prev_btn = nav_button("‹", "Previous page", lambda: self._go(-1))
+        self.next_btn = nav_button("›", "Next page", lambda: self._go(1))
+        self.count = label("", "muted")
+        left = boxed(QVBoxLayout, self.scroll, boxed(QHBoxLayout, 1, pager(self.prev_btn, self.count, self.next_btn), 1,
+                                                     spacing=10), spacing=10)
+
+        # right: the choices
+        self.printers = QPrinterInfo.availablePrinterNames()
+        # "Save as PDF" is handled by DocuHalo itself. Windows' own PDF printer opens a separate save window
+        # with an empty file name, which looks broken, so PDF-type printers are routed here too.
+        self.printer_box = combo([self.SAVE_PDF] + self.printers)
+        if QPrinterInfo.defaultPrinterName() in self.printers and not self._pdf_printer(QPrinterInfo.defaultPrinterName()):
+            self.printer_box.setCurrentText(QPrinterInfo.defaultPrinterName())
+        self.copies = QSpinBox()
+        self.copies.setRange(1, 99)
+        self.pages_mode = combo(["All pages", "Current page", "Page range"])
+        self.range_edit = line_edit("e.g. 1-3, 5")
+        self.range_edit.hide()
+        self.pages_mode.currentTextChanged.connect(lambda t: self.range_edit.setVisible(t == "Page range"))
+        self.orient = combo(["Portrait", "Landscape"])
+        first = self.doc[0].rect
+        if first.width > first.height:
+            self.orient.setCurrentText("Landscape")
+        self.note = label("", "muted", wrap=True)
+        self.print_btn = button("Print", self._print, "accent")
+        right = boxed(QVBoxLayout, label("PRINTER", "field"), self.printer_box,
+                      label("COPIES", "field"), self.copies,
+                      label("PAGES", "field"), self.pages_mode, self.range_edit,
+                      label("ORIENTATION", "field"), self.orient,
+                      self.note, 1,
+                      boxed(QHBoxLayout, button("Cancel", self.reject), 1, self.print_btn, spacing=10),
+                      spacing=8)
+        holder = QWidget()
+        holder.setFixedWidth(290)
+        holder_lay = QVBoxLayout(holder)
+        holder_lay.setContentsMargins(0, 0, 0, 0)
+        holder_lay.addWidget(right)
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(18)
+        lay.addWidget(left, 1)
+        lay.addWidget(holder)
+        QShortcut(QKeySequence(Qt.Key.Key_Left), self, lambda: self._go(-1))
+        QShortcut(QKeySequence(Qt.Key.Key_Right), self, lambda: self._go(1))
+        self.printer_box.currentTextChanged.connect(lambda _t: self._sync_target())
+        self._sync_target()
+
+    SAVE_PDF = "Save as PDF file"
+
+    @classmethod
+    def _pdf_printer(cls, name):
+        return name == cls.SAVE_PDF or bool(re.search(r"pdf|xps|onenote", name, re.I))
+
+    def _sync_target(self):
+        """A PDF target keeps the pages as they are: no paper size or orientation to choose."""
+        to_pdf = self._pdf_printer(self.printer_box.currentText())
+        self.print_btn.setText("Save PDF" if to_pdf else "Print")
+        self.orient.setEnabled(not to_pdf)
+        has_real = any(not self._pdf_printer(p) for p in self.printers)
+        self.note.setText("Saves the pages you chose as a new PDF file. You pick the name and the folder."
+                          if to_pdf else "")
+        if not has_real and not self.printers:
+            self.note.setText(self.note.text() + "\nNo printer was found. Add one in Windows Settings → "
+                              "Printers & scanners to print on paper.")
+
+    def _save_pdf(self, pages):
+        """Write the chosen pages (and copies) to a new PDF, using our own save window."""
+        start = Path(self.path).parent / f"{Path(self.path).stem}_printed.pdf"
+        file, _ = QFileDialog.getSaveFileName(self, "Save PDF as", str(start), "PDF (*.pdf)")
+        if not file:
+            return                                  # cancelled: stay here
+        if not file.lower().endswith(".pdf"):
+            file += ".pdf"
+        out = self.fitz.open()
+        try:
+            for _ in range(self.copies.value()):
+                for number in pages:
+                    out.insert_pdf(self.doc, from_page=number, to_page=number)
+            out.save(file)
+        except Exception as exc:                    # noqa: BLE001
+            log_error("save pdf from print window", exc)
+            message, _fix = friendly_error(exc)
+            return self.note.setText(f"Could not save: {message}")
+        finally:
+            out.close()
+        parent = self.parent()
+        if getattr(parent, "toast", None):
+            parent.toast.popup(True, f"{len(pages) * self.copies.value()} page(s) saved.", file, "Saved as PDF")
+        self.accept()
+
+    def _go(self, step):
+        if 0 <= self.index + step < self.total:
+            self.index += step
+            self._render()
+            self.scroll.verticalScrollBar().setValue(0)
+
+    def _render(self):
+        page = self.doc[self.index]
+        ratio = self.devicePixelRatioF()
+        zoom = max(200, self.scroll.viewport().width() - 16) * ratio / page.rect.width
+        pix = page.get_pixmap(matrix=self.fitz.Matrix(zoom, zoom))
+        pixmap = QPixmap()
+        pixmap.loadFromData(pix.tobytes("png"))
+        pixmap.setDevicePixelRatio(ratio)
+        self.page_label.setPixmap(pixmap)
+        self.count.setText(f"Page {self.index + 1} of {self.total}")
+        self.prev_btn.setEnabled(self.index > 0)
+        self.next_btn.setEnabled(self.index < self.total - 1)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        QTimer.singleShot(0, self._render)          # after the layout has its real size
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        QTimer.singleShot(0, self._render)
+
+    def _wanted_pages(self) -> list[int]:
+        mode = self.pages_mode.currentText()
+        if mode == "Current page":
+            return [self.index]
+        if mode == "Page range":
+            return parse_page_ranges(self.range_edit.text(), self.total)
+        return list(range(self.total))
+
+    def _print(self):
+        from PySide6.QtPrintSupport import QPrinter, QPrinterInfo
+        try:
+            pages = self._wanted_pages()
+        except ValueError as exc:
+            return self.note.setText(str(exc))
+        self.note.setText("")
+        if self._pdf_printer(self.printer_box.currentText()):
+            return self._save_pdf(pages)
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        painter = None
+        try:
+            printer = QPrinter(QPrinterInfo.printerInfo(self.printer_box.currentText()),
+                               QPrinter.PrinterMode.HighResolution)
+            printer.setDocName(self.path.name)
+            printer.setCopyCount(self.copies.value())
+            printer.setPageOrientation(QPageLayout.Orientation.Landscape if self.orient.currentText() == "Landscape"
+                                       else QPageLayout.Orientation.Portrait)
+            painter = QPainter(printer)
+            if not painter.isActive():
+                raise RuntimeError("The printer could not be started.")
+            dpi = min(printer.resolution(), 300)            # sharp enough, and light on memory
+            area = printer.pageRect(QPrinter.Unit.DevicePixel).toRect()
+            for n, number in enumerate(pages):
+                if n:
+                    printer.newPage()
+                pix = self.doc[number].get_pixmap(matrix=self.fitz.Matrix(dpi / 72, dpi / 72), alpha=False)
+                image = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888).copy()
+                fit = image.size().scaled(area.size(), Qt.AspectRatioMode.KeepAspectRatio)
+                painter.drawImage(QRect(area.x() + (area.width() - fit.width()) // 2,
+                                        area.y() + (area.height() - fit.height()) // 2,
+                                        fit.width(), fit.height()), image)
+        except Exception as exc:                    # noqa: BLE001
+            return self.note.setText(f"Could not print: {exc}")
+        finally:
+            if painter is not None and painter.isActive():
+                painter.end()
+            QApplication.restoreOverrideCursor()
+        self.accept()
 
 
 SIGNATURE_FILE = Path.home() / ".toolbox_signature.png"
@@ -2640,8 +3577,8 @@ class SignDialog(Dialog):
         self.size_slider.setRange(10, 60)                       # % of the page width
         self.size_slider.setValue(25)
         self.size_slider.valueChanged.connect(self._resize_mark)
-        self.prev_btn = button("← Previous", lambda: self._go(-1))
-        self.next_btn = button("Next →", lambda: self._go(1))
+        self.prev_btn = nav_button("‹", "Previous page", lambda: self._go(-1))
+        self.next_btn = nav_button("›", "Next page", lambda: self._go(1))
         self.count = label("", "muted")
         self.save_btn = button("Save signed PDF", self.accept, "accent")
         QShortcut(QKeySequence(Qt.Key.Key_PageUp), self, lambda: self._go(-1))
@@ -2710,7 +3647,7 @@ class SignDialog(Dialog):
         right = QVBoxLayout()
         right.setSpacing(8)
         right.addWidget(self.canvas, 1)
-        right.addWidget(boxed(QHBoxLayout, 1, self.prev_btn, self.count, self.next_btn, 1))
+        right.addWidget(boxed(QHBoxLayout, 1, pager(self.prev_btn, self.count, self.next_btn), 1))
 
         cols = QHBoxLayout()
         cols.setSpacing(24)
@@ -3101,12 +4038,12 @@ class StampDialog(Dialog):
         left.addStretch(1)
 
         self.count = label("", "muted")
-        self.prev_btn = button("← Previous", lambda: self._go(-1))
-        self.next_btn = button("Next →", lambda: self._go(1))
+        self.prev_btn = nav_button("‹", "Previous page", lambda: self._go(-1))
+        self.next_btn = nav_button("›", "Next page", lambda: self._go(1))
         right = QVBoxLayout()
         right.setSpacing(8)
         right.addWidget(self.canvas, 1)
-        right.addWidget(boxed(QHBoxLayout, 1, self.prev_btn, self.count, self.next_btn, 1))
+        right.addWidget(boxed(QHBoxLayout, 1, pager(self.prev_btn, self.count, self.next_btn), 1))
         cols = QHBoxLayout()
         cols.setSpacing(24)
         cols.addWidget(left_box)
@@ -3361,6 +4298,20 @@ class DocumentsPage(BasePage):
         super().__init__(app, "Document Tools", "")
         self.tool = None
         self.files: list[Path] = []
+        self.tour_preview = False                   # while a tool tour runs, show the options even with no file
+        self.tour_parts = {}
+        self.tour_btn = button("▶  Show me how", self._start_tool_tour, "quiet")
+        self.tour_btn.setToolTip("A short guided tour of this tool")
+        self.top.addWidget(boxed(QHBoxLayout, 1, self.tour_btn))
+        self.top.addSpacing(8)
+        self.suggest_text = label("", wrap=True)
+        row_box = boxed(QHBoxLayout, spacing=10, margins=(0, 0, 0, 0))
+        self.suggest_row = row_box.layout()
+        self.suggest_box = boxed(QVBoxLayout, self.suggest_text, row_box, name="banner",
+                                 spacing=10, margins=(18, 14, 18, 14))
+        self.suggest_box.hide()
+        self.top.addWidget(self.suggest_box)
+        self.top.addSpacing(8)
         self._build_picker()
         self._build_inputs()
         self.stop = threading.Event()
@@ -3492,9 +4443,17 @@ class DocumentsPage(BasePage):
         self.pagesize = combo(["Fit to image", "A4"])
         self.img_name, self.merge_name = line_edit(), line_edit()
         self.auto_names = {"img2pdf": "", "merge": ""}   # last name filled in by the app
-        self.opts["img2pdf"] = boxed(QHBoxLayout, stacked("PAGE SIZE", self.pagesize),
-                                     stacked("OUTPUT FILE NAME", self.img_name), spacing=26)
-        self.opts["merge"] = stacked("OUTPUT FILE NAME", self.merge_name)
+        self.number_after = {key: MarksPanel(False, lambda: None) for key in ("img2pdf", "merge", "office2pdf")}
+
+        def numbering(key):
+            return section("hash", "Page numbers", "Optional: number the pages of the finished PDF.",
+                           self.number_after[key].frame)
+        self.opts["img2pdf"] = boxed(QVBoxLayout, boxed(QHBoxLayout, stacked("PAGE SIZE", self.pagesize),
+                                                       stacked("OUTPUT FILE NAME", self.img_name), spacing=26),
+                                     numbering("img2pdf"), spacing=14)
+        self.opts["merge"] = boxed(QVBoxLayout, stacked("OUTPUT FILE NAME", self.merge_name),
+                                   numbering("merge"), spacing=14)
+        self.opts["office2pdf"] = numbering("office2pdf")
 
         self.pages_label = label("", "field", wrap=True)
         self.pages_edit = line_edit("e.g.  1-3, 5, 8-")
@@ -3534,39 +4493,40 @@ class DocumentsPage(BasePage):
         self._sync_mediaconv()
 
         self.mark_text = line_edit("e.g. DRAFT or CONFIDENTIAL")
-        self.mark_strength = combo(["Light", "Medium", "Strong"])
-        self.mark_strength.setCurrentIndex(1)
-        self.mark_numbers = CheckBox("Show \"1 of 10\" at the bottom of every page")
+        self.mark_strength = Segmented(["Light", "Medium", "Strong"])
+        self.mark_strength.set_value("Medium")
+        self.marks_full = MarksPanel(True, lambda: self.refresh_ready())
         mark_row = boxed(QHBoxLayout, stacked("WORDING", self.mark_text),
                          stacked("STRENGTH", self.mark_strength), spacing=16)
         mark_row.layout().setStretch(0, 1)
         self.logo_edit = line_edit("No logo chosen")
         self.logo_edit.setReadOnly(True)
         self.logo_edit.setText(self.app.store.get("logo_path", ""))
-        logo_row = boxed(QHBoxLayout, self.logo_edit, button("✕", lambda: self._set_logo("")),
+        logo_row = boxed(QHBoxLayout, self.logo_edit, nav_button("✕", "Remove logo", lambda: self._set_logo("")),
                          button("Choose logo", self._pick_logo, "accent"), spacing=10)
-        self.logo_pos = combo(["Top right", "Top left", "Bottom right", "Bottom left", "Center"])
-        self.logo_size = combo(["Small", "Medium", "Large"])
-        self.logo_size.setCurrentIndex(1)
-        place_row = boxed(QHBoxLayout, stacked("POSITION", self.logo_pos),
-                          stacked("SIZE", self.logo_size), 1, spacing=16)
-        logo_panel = boxed(QVBoxLayout, label("ADD A LOGO", "field"), logo_row, place_row,
-                           name="desc", spacing=10, margins=(16, 14, 16, 16))
-        text_panel = boxed(QVBoxLayout, label("ADD TEXT", "field"), mark_row,
-                           name="desc", spacing=10, margins=(16, 14, 16, 16))
-        number_panel = boxed(QVBoxLayout, label("ADD PAGE NUMBERS", "field"), self.mark_numbers,
-                             name="desc", spacing=10, margins=(16, 14, 16, 16))
+        self.logo_pos = PositionPicker(["Top right", "Top left", "Bottom right", "Bottom left", "Center"])
+        self.logo_size = Segmented(["Small", "Medium", "Large"])
+        self.logo_size.set_value("Medium")
+        place_row = boxed(QHBoxLayout, stacked("POSITION", self.logo_pos), stacked("SIZE", self.logo_size), 1,
+                          spacing=32)
+        logo_panel = section("pdf2img", "Logo", "Put your logo on every page.", logo_row, place_row)
+        text_panel = section("text", "Text watermark", "A word such as DRAFT or CONFIDENTIAL on every page.", mark_row)
+        number_panel = section("hash", "Page numbers", "Number every page. Skip the cover if you like.",
+                               self.marks_full.numbers_box)
+        hf_panel = section("header", "Header & footer", "Repeat a line of text at the top or bottom of every page.",
+                           self.marks_full.hf_box)
         self.stamp = None                                       # placement made by hand (see StampDialog)
-        self.stamp_note = label("", "muted", wrap=True)
+        self.stamp_note = label("", "hint", wrap=True)
         self.stamp_reset = button("Reset", self._reset_stamp)
         self.stamp_btn = button("Place on page", self._place_stamp, "accent", 170)
-        self.stamp_btn.setMinimumHeight(46)
-        hand_row = boxed(QHBoxLayout, boxed(QVBoxLayout, label("PLACE IT YOURSELF", "field"), self.stamp_note, spacing=4),
-                         self.stamp_reset, self.stamp_btn, name="desc", spacing=12, margins=(16, 14, 16, 14))
-        hand_row.layout().setStretch(0, 1)
-        self.opts["watermark"] = boxed(QVBoxLayout, label("Choose at least one: a logo, text or page numbers.", "muted"),
-                                       logo_panel, text_panel, hand_row, number_panel, spacing=12)
-        for signal in (self.mark_text.textChanged, self.logo_edit.textChanged, self.mark_numbers.toggled):
+        self.stamp_btn.setMinimumHeight(44)
+        hand_row = section("move", "Place it yourself", self.stamp_note, right=boxed(
+            QHBoxLayout, self.stamp_reset, self.stamp_btn, spacing=10))
+        self.tour_parts = {"logo": logo_panel, "text": text_panel, "hand": hand_row, "numbers": number_panel,
+                           "headfoot": hf_panel}
+        self.opts["watermark"] = boxed(QVBoxLayout, label("Pick at least one. You can mix them all.", "muted"),
+                                       logo_panel, text_panel, hand_row, number_panel, hf_panel, spacing=12)
+        for signal in (self.mark_text.textChanged, self.logo_edit.textChanged):
             signal.connect(lambda *_a: self.refresh_ready())    # the button follows what is chosen
         for signal in (self.mark_text.textChanged, self.logo_edit.textChanged):
             signal.connect(lambda *_a: self._reset_stamp())     # a new logo or new words need a new placement
@@ -3587,6 +4547,35 @@ class DocumentsPage(BasePage):
         self.out_edit.setText(self.app.store.get("default_folder") or self.app.store.get("doc_out", DEFAULT_FOLDER))
         self.inner.addWidget(path_block("SAVE TO FOLDER", self.out_edit,
                                         lambda: self.browse_folder(self.out_edit)))
+        self.name_edit = line_edit("File name")
+        self._name_for = None                       # which file the box was last filled in for
+        self.name_block = stacked("FILE NAME  ·  change it if you want a different name", self.name_edit)
+        self.inner.addWidget(self.name_block)
+
+    NAME_FREE = ("merge", "img2pdf", "pdf2img")      # these already name their result, or make many files
+
+    def _custom_name(self, key, files):
+        """The name the person typed, if it applies to this job (one file, one result file)."""
+        if key in self.NAME_FREE or len(files) != 1:
+            return ""
+        text = self.name_edit.text().strip()
+        return "" if text == files[0].stem else text   # unchanged = keep the normal name
+
+    def _only_file(self):
+        """The one file that is selected, or None (nothing chosen yet, or several files)."""
+        if self.tool.get("multi"):
+            return self.files[0] if len(self.files) == 1 else None
+        raw = clean_path(self.single_edit.text())
+        return Path(raw) if raw and Path(raw).is_file() else None
+
+    def _sync_name_block(self):
+        one = self._only_file() if not self._missing_file() else None
+        show = (one is not None or self.tour_preview) and self.tool["key"] not in self.NAME_FREE
+        self.name_block.setVisible(show)
+        current = str(one) if one else None
+        if current != self._name_for:               # a different file: start from its own name
+            self._name_for = current
+            self.name_edit.setText(one.stem if one else "")
 
     def _sync_mediaconv(self):
         """The video quality choice only matters for MP4, so it only shows then."""
@@ -3600,7 +4589,11 @@ class DocumentsPage(BasePage):
         if self.tool and key == self.tool["key"]:
             return
         tool = self.tool = TOOL_BY_KEY[key]
+        self.suggest_box.hide()
         self.app.store.set("last_tool", key)
+        if hasattr(self, "name_edit"):
+            self.name_edit.clear()                  # a name typed for one tool should not follow to the next
+            self._name_for = None
         self.setUpdatesEnabled(False)               # one repaint for the whole change
         for k, tile in self.tiles.items():
             tile.set_active(k == key)
@@ -3629,8 +4622,8 @@ class DocumentsPage(BasePage):
     def missing_input(self) -> str:
         need = self._missing_file()
         if not need and self.tool["key"] == "watermark" and not (
-                self.mark_text.text().strip() or self.logo_edit.text().strip() or self.mark_numbers.isChecked()):
-            return "First, add a logo, text or page numbers."
+                self.mark_text.text().strip() or self.logo_edit.text().strip() or self.marks_full.options()):
+            return "First, add a logo, text, page numbers, a header or a footer."
         return need
 
     def _missing_file(self) -> str:
@@ -3649,11 +4642,87 @@ class DocumentsPage(BasePage):
             return f"First, choose {tool['accepts']}."
         return ""
 
+    def _start_tool_tour(self):
+        self.app.start_tour(self.tool["key"])
+
+    def clear_inputs(self):
+        if self.tool.get("multi"):
+            self.files.clear()
+            self._render_files()
+        else:
+            self._clear_single()
+        if hasattr(self, "name_edit"):
+            self.name_edit.clear()
+        self.suggest_box.hide()
+
+    # -- a file dropped on the wrong tool: offer the right one --
+    def _suggest_tool(self, paths):
+        suffix = paths[0].suffix.lower()
+        current = self.tool["key"]
+        keys = [k for k in SUGGEST_ORDER if k != current and suffix in TOOL_BY_KEY[k].get("exts", ())]
+        keys += [t["key"] for t in TOOLS if t["key"] != current and t["key"] not in keys
+                 and suffix in t.get("exts", ())]
+        keys = keys[:3]
+        if not keys:
+            return False
+        kind = KIND_WORDS.get(suffix, f"{suffix.lstrip('.').upper()} file")
+        article = "an" if kind[0] in "AEIOU" else "a"
+        clear_layout(self.suggest_row)
+        self.suggest_text.setText(f"That looks like {article} {kind}, and {self.tool['title']} can't use it. "
+                                  "Do you want one of these tools instead?")
+        for k in keys:
+            self.suggest_row.addWidget(button(TOOL_BY_KEY[k]["title"],
+                                              lambda _c=False, k=k, p=list(paths): self._switch_and_take(k, p),
+                                              "accent"))
+        self.suggest_row.addWidget(button("No thanks", self.suggest_box.hide))
+        self.suggest_row.addStretch(1)
+        self.suggest_box.show()
+        return True
+
+    def _switch_and_take(self, key, paths):
+        self.suggest_box.hide()
+        self.select_tool(key)
+        self._take_files(paths)
+
+    def tool_tour(self, key):
+        """(widgets to light up, note) for each step of a guided tour of one document tool."""
+        tool = TOOL_BY_KEY[key]
+        texts, tip = TUTORIALS.get(key, ([], ""))
+        skip = ("save folder", "file name", "print")
+        mid = [t for t in texts[1:-1] if not any(s in t.lower() for s in skip)]
+
+        def block(widget):
+            return lambda: [widget.parentWidget().parentWidget()]
+        add = (lambda: [self.multi_box if self.tool.get("multi") else self.single_box],
+               (texts[0] if texts else "Add your file here.") + " You can also drag a file in or press Ctrl+V.")
+        folder = (block(self.out_edit), "Your finished file is saved in this folder.")
+        name = (lambda: [self.name_block], "Want a different file name? Type it here. Leave it to keep the original.")
+        go = (lambda: [self.primary_btn], (texts[-1] if texts else "Click this to start."))
+        if key == "watermark":
+            p = self.tour_parts
+            middle = [
+                (lambda: [p["logo"]], "Logo: choose a picture, click a dot on the little page for where it goes, "
+                                      "then pick a size."),
+                (lambda: [p["text"]], "Text: type a word such as DRAFT and choose how strong it looks."),
+                (lambda: [p["hand"]], "Want full control? Place on page lets you drag, resize and fade it by hand."),
+                (lambda: [p["numbers"]], "Page numbers: pick the style and the spot. Tick Don't number the first "
+                                         "page for a cover."),
+                (lambda: [p["headfoot"]], "A header or footer line repeats at the top or bottom of every page."),
+            ]
+        elif key in self.opts:
+            middle = [(lambda: [self.opts.get(key)], " ".join(mid + ([tip] if tip else [])) or "Choose your options here.")]
+        else:
+            middle = []
+            if mid or tip:
+                go = (go[0], " ".join(mid + [go[1]] + ([tip] if tip else [])))
+        return [(lambda: [self.tiles[key]], tool["desc"]), add, *middle, folder, name, go]
+
     def refresh_ready(self):
         super().refresh_ready()
-        ready = not self._missing_file()            # options appear once there's a file
+        ready = not self._missing_file() or self.tour_preview      # options appear once there's a file
         for key, frame in self.opts.items():
             frame.setVisible(ready and key == self.tool["key"])
+        self._sync_name_block()
 
     # -- drag and drop (anywhere on the Documents page) --
     def dragEnterEvent(self, event):
@@ -3700,10 +4769,16 @@ class DocumentsPage(BasePage):
         self._take_files(paths)
 
     def _take_files(self, paths):
+        self.suggest_box.hide()
         if not self.tool.get("multi"):
+            exts = self.tool.get("exts")
+            if exts and paths[0].suffix.lower() not in exts and self._suggest_tool(paths):
+                return
             self.single_edit.setText(str(paths[0]))
             return self._update_file_info()
         good = [p for p in paths if p.suffix.lower() in self.tool["exts"]]
+        if not good and self._suggest_tool(paths):
+            return
         self.files += [p for p in good if p not in self.files]
         self._render_files()
         if len(good) < len(paths):
@@ -3915,6 +4990,19 @@ class DocumentsPage(BasePage):
         viewer.deleteLater()
 
     def _start(self):
+        """Set up FFmpeg / Tesseract by itself first if this tool needs it, then run the job."""
+        key = self.tool["key"]
+        try:
+            paths = list(self.files) if self.tool.get("multi") else [Path(clean_path(self.single_edit.text()))]
+        except Exception:                           # noqa: BLE001
+            paths = []
+        if key == "mediaconv":
+            return self.ensure_tool("ffmpeg", self._run_start)
+        if key == "ocr" or (key == "pdf2txt" and any(f.suffix.lower() in IMG_EXTS for f in paths)):
+            return self.ensure_tool("tesseract", self._run_start)
+        self._run_start()
+
+    def _run_start(self):
         tool, key = self.tool, self.tool["key"]
         out_text = clean_path(self.out_edit.text())
         out_dir = Path(out_text)
@@ -3955,9 +5043,10 @@ class DocumentsPage(BasePage):
         elif key == "watermark":
             text = self.mark_text.text().strip()
             logo_path = self.logo_edit.text().strip()
-            if not (text or logo_path or self.mark_numbers.isChecked()):
-                return self.set_status("Choose a logo, type watermark text, or tick page numbers.", "err")
-            opts = {"text": text, "numbers": self.mark_numbers.isChecked(),
+            marks = self.marks_full.options()
+            if not (text or logo_path or marks):
+                return self.set_status("Choose a logo, type watermark text, or set up page numbers, a header or a footer.", "err")
+            opts = {"text": text, "marks": marks,
                     "opacity": {"Light": 0.15, "Medium": 0.3, "Strong": 0.5}[self.mark_strength.currentText()]}
             if logo_path:
                 where = self.logo_pos.currentText()
@@ -4025,7 +5114,9 @@ class DocumentsPage(BasePage):
                 return
 
         self.app.store.set("doc_out", str(out_dir))
-        job = {"files": files, "out_dir": out_dir, "opts": opts, "stop": self.stop}
+        job = {"files": files, "out_dir": out_dir, "opts": opts, "stop": self.stop,
+               "rename": self._custom_name(key, files),
+               "marks": self.number_after[key].options() if key in self.number_after else None}
         name = files[0].name if len(files) == 1 else f"{len(files)} files"
         self.begin_busy("Working...")
         self.stop.clear()
@@ -4058,6 +5149,7 @@ class DocumentsPage(BasePage):
                 self.ui(self.apply_progress, overall, f"{prefix}\n{text}")
             try:
                 result, _summary = getattr(DocOps, tool["key"])(dict(job, files=[src]), report)
+                self._number_result(job, result)
                 done.append((src, result))
             except Exception as exc:                # noqa: BLE001
                 log_error(f"{tool['key']} failed on {src.name}", exc)
@@ -4084,17 +5176,41 @@ class DocumentsPage(BasePage):
             self.app.toast.popup(True, f"Converted {len(done)} files, {len(failed)} failed.",
                                  str(done[0][1] if len(done) == 1 else out_dir))
 
+    @staticmethod
+    def _number_result(job, result):
+        """"Add page numbers" ticked on Merge / Images -> PDF / Office -> PDF: number the finished PDF."""
+        if job.get("marks") and result is not None and Path(result).suffix.lower() == ".pdf" and Path(result).is_file():
+            number_pdf_file(Path(result), job["marks"])
+
+    @staticmethod
+    def _apply_name(result: Path, summary: str, wanted: str):
+        """Give the finished file the name the person chose (never overwriting another file)."""
+        stem = safe_name(wanted, result.stem)
+        if stem.lower().endswith(result.suffix.lower()):
+            stem = stem[:-len(result.suffix)] or result.stem
+        new = unique_path(result.with_name(stem + result.suffix))
+        if new != result:
+            result.rename(new)
+            summary = summary.replace(str(result), str(new)).replace(result.name, new.name)
+        return new, summary
+
     def _worker(self, key, job, title):
         report = lambda frac, text: self.ui(self.apply_progress, frac, text)   # noqa: E731
+        self._last_inputs = list(job.get("files") or [])
         try:
             result, summary = getattr(DocOps, key)(job, report)
+            self._number_result(job, result)
+            if job.get("rename") and result is not None and Path(result).is_file():
+                result, summary = self._apply_name(Path(result), summary, job["rename"])
             self.ui(self.finish, True, summary, result, title)
         except ImportError as exc:
             name = getattr(exc, "name", "") or "a required package"
             pkg = {"fitz": "pymupdf", "pptx": "python-pptx"}.get(name, name)
             self.ui(self.finish, False, f"Missing package '{name}'. Run: pip install {pkg}")
         except Exception as exc:                   # noqa: BLE001
-            self.ui(self.finish, False, f"Failed: {exc}")
+            log_error(f"{key} failed", exc)
+            message, fix = friendly_error(exc)
+            self.ui(self.finish, False, message, None, "", fix)
 
 
 # --------------------------------------------------------------------------- #
@@ -4118,11 +5234,15 @@ class QueueItem(QFrame):
         self.bar.setRange(0, 1000)
         self.open_btn = button("Open file", self._open)
         self.open_btn.hide()
-        remove = button("✕", lambda: on_remove(self))
-        remove.setToolTip("Cancel / remove")
+        self.retry_btn = button("Try again", lambda: None)
+        self.retry_btn.hide()
+        self.remove_btn = button("✕", lambda: on_remove(self))
+        self.remove_btn.setToolTip("Cancel this download")
         lay = QVBoxLayout(self)
         lay.setContentsMargins(14, 10, 10, 12)
-        head = boxed(QHBoxLayout, self.name, self.open_btn, remove)
+        self.update_btn = button("Update downloader", lambda: None)
+        self.update_btn.hide()
+        head = boxed(QHBoxLayout, self.name, self.open_btn, self.update_btn, self.retry_btn, self.remove_btn)
         head.layout().setStretch(0, 1)
         for w in (head, self.info, self.bar):
             lay.addWidget(w)
@@ -4136,6 +5256,7 @@ class QueueItem(QFrame):
 
 class MediaPage(BasePage):
     KIND = "Media"
+    tour_preview = False                            # while a tour runs, show rows that wait for a link
     MAX_W = 16777215
     VIDEO, AUDIO = "Video (MP4)", "Audio only"
     DEFAULT_VIDEO_QUALITIES = ["Best available", "2160p · 4K", "1440p · 2K", "1080p · Full HD",
@@ -4144,6 +5265,10 @@ class MediaPage(BasePage):
     AUDIO_FORMATS = ["MP3 · works everywhere", "M4A · better quality", "WAV · lossless, large"]
     AUDIO_BITRATES = ["320 kbps · best", "256 kbps", "192 kbps · recommended",
                       "128 kbps · smaller", "96 kbps · smallest"]
+    SUB_LANGS = {"English": "en.*", "Filipino / Tagalog": "tl,fil", "Spanish": "es.*", "French": "fr.*",
+                 "German": "de.*", "Portuguese": "pt.*", "Indonesian": "id", "Japanese": "ja", "Korean": "ko",
+                 "Chinese": "zh.*", "Hindi": "hi", "Arabic": "ar", "Russian": "ru"}
+    SUB_HOW = ["Separate .srt file", "Put inside the video"]
 
     def __init__(self, app):
         super().__init__(app, "Media Downloader",
@@ -4156,14 +5281,18 @@ class MediaPage(BasePage):
         self.slots = threading.Semaphore(3)         # at most three lookups at once
         self._is_list = False
         if not ffmpeg_available():
-            text = label("⚠  FFmpeg was not found. Audio conversion is unavailable and video quality "
-                         "will be limited. Install it with:  winget install ffmpeg  (then restart this app).",
-                         wrap=True)
+            text = label("ℹ  The first time you download, DocuHalo gets a small helper by itself (FFmpeg, about "
+                         "110 MB). It makes audio files and the best video quality possible. It happens only once "
+                         "and you don't need to do anything.", wrap=True)
             self.top.addWidget(boxed(QVBoxLayout, text, name="banner", margins=(18, 14, 18, 14)))
             self.top.addSpacing(16)
+        self.clip_link = None
+        self.top.addWidget(boxed(QHBoxLayout, 1, button("▶  Show me how", self._start_tour, "quiet")))
+        self.top.addSpacing(8)
         self._build_form()
         self.build_footer("Download", self._start)
         self.refresh_ready()
+        QApplication.clipboard().dataChanged.connect(self._on_clipboard)
         self.queue_head = boxed(QHBoxLayout, label("DOWNLOAD QUEUE", "field"), 1,
                                 button("Clear finished", self._clear_finished))
         self.queue_head.hide()
@@ -4178,6 +5307,13 @@ class MediaPage(BasePage):
         self.check_timer.setSingleShot(True)
         self.check_timer.setInterval(600)
         self.check_timer.timeout.connect(self._check)
+        self.clip_label = label("", wrap=False)
+        self.clip_banner = boxed(QHBoxLayout, self.clip_label, 1,
+                                 button("Add link", self._add_clip_link, "accent"),
+                                 button("✕", self._dismiss_clip),
+                                 name="banner", spacing=10, margins=(16, 8, 10, 8))
+        self.clip_banner.hide()
+        self.inner.addWidget(self.clip_banner)
         self.url_edit = line_edit("Paste one or more links here")
         self.url_edit.setMinimumHeight(54)
         self.url_edit.returnPressed.connect(self._retry)
@@ -4203,7 +5339,7 @@ class MediaPage(BasePage):
         self.mode = Segmented([self.VIDEO, self.AUDIO])
         self.mode.changed.connect(self._on_mode)
         self.afmt = combo(self.AUDIO_FORMATS)
-        self.afmt.currentTextChanged.connect(lambda v: self.abit.setEnabled(not v.startswith("WAV")))
+        self.afmt.currentTextChanged.connect(lambda v: self._on_audio_format(v))
         self.abit = combo(self.AUDIO_BITRATES)
         self.abit.setCurrentIndex(2)
         self.afmt_stack = stacked("AUDIO FORMAT", self.afmt)
@@ -4215,6 +5351,32 @@ class MediaPage(BasePage):
         self.playlist_check.hide()
         self.playlist_check.toggled.connect(lambda _on: self._on_url_changed())
         self.inner.addWidget(self.playlist_check)
+
+        # audio: put the picture and song details inside the file
+        self.cover_check = CheckBox("Add cover art, title and artist to the audio file")
+        self.cover_check.setChecked(True)
+        self.cover_check.hide()
+        self.inner.addWidget(self.cover_check)
+
+        # video: subtitles
+        self.subs_check = CheckBox("Download subtitles")
+        self.subs_check.setToolTip("Shown only when this video has subtitles. Words drawn on the picture are not subtitles.")
+        self.sub_info = {}                          # link -> languages that video really has (None: not known)
+        self.sub_map = dict(self.SUB_LANGS)         # what the language box shows -> which subtitles to ask for
+        self.subs_lang = combo(list(self.SUB_LANGS))
+        self.subs_how = combo(self.SUB_HOW)
+        self.subs_available = False
+        self.subs_check.toggled.connect(lambda on: (self.subs_lang.setEnabled(on), self.subs_how.setEnabled(on)))
+        self.subs_lang.setEnabled(False)
+        self.subs_how.setEnabled(False)
+        self.subs_row = boxed(QHBoxLayout, self.subs_check, self.subs_lang, self.subs_how, 1, spacing=14)
+        self.subs_row.hide()
+        self.inner.addWidget(self.subs_row)
+
+        self.watch_check = CheckBox("Offer to add links I copy")
+        self.watch_check.setChecked(bool(self.app.store.get("watch_clipboard", True)))
+        self.watch_check.toggled.connect(lambda on: self.app.store.set("watch_clipboard", bool(on)))
+        self.inner.addWidget(self.watch_check)
 
         self.out_edit = line_edit()
         self.out_edit.setText(self.app.store.get("default_folder") or self.app.store.get("media_out", DEFAULT_FOLDER))
@@ -4250,8 +5412,100 @@ class MediaPage(BasePage):
         super().refresh_ready()
         ready = not self.missing_input()            # quality choices appear once there's a link
         video = self.mode.value() == self.VIDEO
-        self.afmt_stack.setVisible(ready and not video)
-        self.abit_stack.setVisible(ready and not video)
+        prev = self.tour_preview                    # a tour shows the rows that normally wait for a link
+        audio_rows = (ready and not video) or prev in ("all", "audio")
+        self.afmt_stack.setVisible(audio_rows)
+        self.abit_stack.setVisible(audio_rows)
+        self.cover_check.setVisible(audio_rows)
+        self._refresh_subs()
+        self.subs_row.setVisible((ready and video and self.subs_available) or prev in ("all", "video"))
+
+    def _sub_options(self, info) -> dict:
+        """Languages this video really offers: {name: (what to ask for, real / auto)}.
+        Machine translations are left out on purpose: sites often refuse them (HTTP 429) and they are the least accurate."""
+        real = {c for c in (info.get("subtitles") or {}) if c != "live_chat"}
+        auto = set(info.get("automatic_captions") or {})
+        spoken = {c[:-5] for c in auto if c.endswith("-orig")}  # what the video itself says, written out ("tl-orig" -> "tl")
+
+        def has(pattern, codes):
+            return any(re.fullmatch(p, c) for p in pattern.split(",") for c in codes)
+        found = {}
+        for name, pattern in self.SUB_LANGS.items():
+            if has(pattern, real):
+                found[name] = (pattern, "real")
+            elif has(pattern, spoken):
+                found[name] = (pattern, "auto")             # machine translations are left out on purpose:
+        for code in sorted(real):                           # real subtitles in other languages
+            if not any(has(p, [code]) for p in self.SUB_LANGS.values()):
+                found[code] = (re.escape(code), "real")
+        return found
+
+    def _refresh_subs(self):
+        """Offer subtitles only when every chosen video really has them; otherwise the option stays hidden."""
+        links = self._links()
+        known = [self.sub_info.get(u) for u in links]
+        if not links or any(k is None for k in known):
+            offers = {}                             # not looked up yet, a playlist, or no subtitles: nothing to offer
+        else:
+            names = set.intersection(*[set(k) for k in known])
+            offers = {n: (known[0][n][0], "auto" if any(k[n][1] == "auto" for k in known) else "real")
+                      for n in names}
+        mapping = {f"{n}{'  (automatic)' if kind == 'auto' else ''}": pattern
+                   for n, (pattern, kind) in sorted(offers.items())}
+        if list(mapping) != list(self.sub_map):
+            keep = self.subs_lang.currentText().split("  (")[0]
+            self.sub_map = mapping
+            self.subs_lang.blockSignals(True)
+            self.subs_lang.clear()
+            self.subs_lang.addItems(list(mapping))
+            wanted = [i for i, t in enumerate(mapping) if t.split("  (")[0] == keep]
+            self.subs_lang.setCurrentIndex(wanted[0] if wanted else 0)
+            self.subs_lang.blockSignals(False)
+        self.subs_available = bool(mapping)
+        if not self.subs_available:
+            self.subs_check.setChecked(False)       # a tick from an earlier video must not follow to this one
+
+    def _on_audio_format(self, value):
+        wav = value.startswith("WAV")
+        self.abit.setEnabled(not wav)
+        self.cover_check.setEnabled(not wav)        # WAV files cannot carry a picture
+        if wav:
+            self.cover_check.setToolTip("WAV files cannot hold cover art. Choose MP3 or M4A.")
+        else:
+            self.cover_check.setToolTip("")
+
+    # -- copied links: offer to add them --
+    def _on_clipboard(self):
+        if not self.watch_check.isChecked():
+            return
+        text = QApplication.clipboard().text().strip()
+        if not text or len(text) > 600 or len(text.split()) != 1:
+            return
+        if not is_valid_url(text) or "." not in urlparse(text).netloc.strip("."):
+            return
+        if text in self.url_edit.text().split():
+            return
+        self.clip_link = text
+        shown = text if len(text) <= 70 else text[:67] + "..."
+        self.clip_label.setText(f"🔗  Link copied:  {shown}")
+        self.clip_banner.show()
+
+    def _dismiss_clip(self):
+        self.clip_link = None
+        self.clip_banner.hide()
+
+    def _add_clip_link(self):
+        link, self.clip_link = self.clip_link, None
+        self.clip_banner.hide()
+        if link:
+            self._add_links([link])
+
+    def _add_links(self, links):
+        current = self.url_edit.text().split()
+        if all(is_valid_url(u) for u in current + links):
+            links = list(dict.fromkeys(current + links))    # add to the list, keep what's there
+        self.url_edit.setText(" ".join(links))
+        self._retry()
 
     def _clear_link(self):
         self.url_edit.clear()                       # also removes the cards
@@ -4262,15 +5516,12 @@ class MediaPage(BasePage):
         text = QApplication.clipboard().text().strip()
         if not text:
             return self.set_status("Your clipboard is empty. Copy a video link first.", "err")
-        links = text.split()
-        current = self.url_edit.text().split()
-        if all(is_valid_url(u) for u in current + links):
-            links = list(dict.fromkeys(current + links))    # add to the list, keep what's there
-        self.url_edit.setText(" ".join(links))
-        self._retry()
+        self._add_links(text.split())
 
     def _on_url_changed(self):
         self.refresh_ready()
+        if self.clip_link and self.clip_link in self.url_edit.text().split():
+            self._dismiss_clip()
         url = self.url_edit.text().strip()
         is_list = is_valid_url(url) and looks_like_playlist(url)
         if is_list != self._is_list:
@@ -4285,6 +5536,37 @@ class MediaPage(BasePage):
     def _on_mode(self, value):
         self.refresh_ready()
         self._sync_cards()                          # quality dropdowns are for video only
+        seen = self.app.store.get("tours_seen", [])
+        if value == self.AUDIO and "media-audio" not in seen and self.app.tour is None:
+            QTimer.singleShot(250, lambda: self.app.start_tour("media-audio"))   # first time: show the audio options
+
+    def _start_tour(self):
+        self.app.start_tour("media-audio" if self.mode.value() == self.AUDIO else "media-video")
+
+    def tour_steps(self, audio):
+        """(widgets to light up, note) for a tour of the Video or the Audio only choice."""
+        def block(widget):
+            return lambda: [widget.parentWidget().parentWidget()]
+        link = (block(self.url_edit), "Paste your video or playlist link here, or click Paste.")
+        folder = (block(self.out_edit), "Your download is saved in this folder.")
+        go = (lambda: [self.primary_btn], "Click Download. It turns on after you add a valid link.")
+        if audio:
+            return [link,
+                    (lambda: [self.mode.parentWidget()],
+                     "Audio only is on. It saves just the sound. Click Video (MP4) to get the picture too."),
+                    (lambda: [self.afmt_stack], "Choose the audio format, such as MP3 or M4A."),
+                    (lambda: [self.abit_stack], "Choose the audio quality. Higher sounds better but makes a bigger file."),
+                    (lambda: [self.cover_check],
+                     "Put the cover picture, title and artist inside the file. WAV files cannot hold a picture."),
+                    folder, go]
+        return [link,
+                (lambda: [self.watch_check],
+                 "Copy a link anywhere and DocuHalo offers to add it. Untick this if you don't want that."),
+                (lambda: [self.mode.parentWidget()],
+                 "Video (MP4) is on. Click Audio only if you just want the sound, for music or podcasts."),
+                (lambda: [self.subs_row],
+                 "When the video has subtitles, tick here to download them and choose the language."),
+                folder, go]
 
     def _retry(self):
         """Enter or Paste: look again, including the links that failed last time."""
@@ -4323,10 +5605,13 @@ class MediaPage(BasePage):
     def _on_lookup(self, key, info, error, thumb_bytes):
         self.looking.discard(key)
         if info is None:
-            self.lookups[key] = (False, f"Could not read this link.\n{key[0]}\n{error[:160]}\n"
-                                        "If it's a real link, update the downloader in Settings.", None, [])
+            friendly = friendly_download_error(error)
+            self.lookups[key] = (False, (f"{friendly}\n{key[0]}\nDetails: {error[:160]}" if friendly else
+                                         f"Could not read this link.\n{key[0]}\n{error[:160]}\n"
+                                         "If it's a real link, update the downloader in Settings."), None, [])
         else:
             title = info.get("title") or "Untitled"
+            self.sub_info[key[0]] = None if info.get("_type") == "playlist" else self._sub_options(info)
             if info.get("_type") == "playlist":     # videos differ: offer the standard maximums
                 meta = f"Playlist  ·  {len(info.get('entries') or [])} videos"
                 qualities = self.DEFAULT_VIDEO_QUALITIES
@@ -4367,16 +5652,22 @@ class MediaPage(BasePage):
     def _make_card(self, url, result):
         ok, text, image, qualities = result or (True, f"Looking up this link...\n{url}", None, [])
         thumb = label("▶" if ok else "!", "muted")
-        thumb.setFixedSize(128, 72)
+        thumb.setFixedSize(*((128, 72) if ok else (40, 40)))
         thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
         if image is not None:
             thumb.setPixmap(image)
-        info = label(text, "bold", wrap=True)
-        restyle(info, "tone", "" if ok else "err")
+        if ok:
+            info = label(text, "bold", wrap=True)
+        else:                                       # the plain-words reason first, the technical part small below
+            head, _, rest = text.partition("\n")
+            advice, _, rest = rest.partition("\n")
+            info = boxed(QVBoxLayout, label(head, "bold", wrap=True), label(advice, wrap=True),
+                         label(rest, "hint", wrap=True), spacing=4, margins=(0, 0, 0, 0))
+            restyle(info.layout().itemAt(0).widget(), "tone", "err")
         box = None
         if qualities:
             box = combo(qualities)
-            box.setFixedWidth(170)
+            box.setFixedWidth(260)
             if self.choice.get(url) in qualities:
                 box.setCurrentText(self.choice[url])
             box.currentTextChanged.connect(lambda v, u=url: self.choice.__setitem__(u, v))
@@ -4400,11 +5691,40 @@ class MediaPage(BasePage):
         return pixmap
 
     def _qualities(self, info):
-        heights = sorted({min(f["height"], f.get("width") or f["height"]) for f in info.get("formats", [])
-                          if f.get("height") and f.get("vcodec") not in (None, "none")}, reverse=True)
-        return ["Best available"] + [self.QUALITY_NAMES.get(h, f"{h}p") for h in heights]
+        """Quality choices, each with its estimated download size, e.g. '1080p · Full HD · ~85.3 MB'."""
+        duration = info.get("duration") or 0
+        formats = info.get("formats", [])
+
+        def size_of(f):
+            n = f.get("filesize") or f.get("filesize_approx")
+            if not n and duration and f.get("tbr"):
+                n = f["tbr"] * 1000 / 8 * duration       # no size given: work it out from the bitrate
+            return n or 0
+        audio = max((size_of(f) for f in formats if f.get("vcodec") in (None, "none")
+                     and f.get("acodec") not in (None, "none")), default=0)
+        sizes = {}
+        for f in formats:
+            if not f.get("height") or f.get("vcodec") in (None, "none"):
+                continue
+            h = min(f["height"], f.get("width") or f["height"])
+            n = size_of(f)
+            if n and f.get("acodec") in (None, "none"):
+                n += audio                               # a video-only stream gets the sound added
+            sizes[h] = max(sizes.get(h, 0), n)
+
+        def named(text, n):
+            return f"{text} · ~{fmt_size(n)}" if n else text
+        best = max(sizes.values(), default=0)
+        return [named("Best available", best)] + [named(self.QUALITY_NAMES.get(h, f"{h}p"), sizes[h])
+                                                  for h in sorted(sizes, reverse=True)]
 
     def _start(self):
+        # audio needs FFmpeg; video is better with it but works without if the setup fails
+        audio = self.mode.value() == self.AUDIO
+        embed = self.subs_check.isChecked() and self.subs_how.currentText() == self.SUB_HOW[1]
+        self.ensure_tool("ffmpeg", self._run_start, required=audio or embed)
+
+    def _run_start(self):
         links = self.url_edit.text().split()
         out_text = clean_path(self.out_edit.text())
         out_dir = Path(out_text)
@@ -4416,9 +5736,6 @@ class MediaPage(BasePage):
             return self.set_status(f"This doesn't look like a link: {bad[0]}", "err")
         if not out_text or not out_dir.is_dir():
             return self.set_status("Please select a valid output folder.", "err")
-        if audio and not ffmpeg_available():
-            return self.set_status("FFmpeg is required for audio conversion.\n"
-                                   "Install it with:  winget install ffmpeg  then restart the app.", "err")
         for url in links:
             picked = self.choice.get(url, "")
             m = re.match(r"(\d+)p", picked)
@@ -4428,7 +5745,13 @@ class MediaPage(BasePage):
                 "codec": self.afmt.currentText().split()[0].lower(),
                 "bitrate": self.abit.currentText().split()[0],
                 "playlist": self.playlist_check.isChecked() and looks_like_playlist(url),
+                "cover": audio and self.cover_check.isChecked() and self.cover_check.isEnabled(),
+                "subs": ({"lang": self.sub_map.get(self.subs_lang.currentText(), "en.*"),
+                          "embed": self.subs_how.currentText() == self.SUB_HOW[1]}
+                         if (not audio and self.subs_check.isChecked()) else None),
             }, self._remove_item)
+            item.retry_btn.clicked.connect(lambda _c=False, i=item: self._retry_item(i))
+            item.update_btn.clicked.connect(lambda _c=False: self.app.pages["settings"]._update_downloader())
             self.queue.append(item)
             self.queue_layout.addWidget(item)
         self.app.store.set("media_out", str(out_dir))
@@ -4443,10 +5766,32 @@ class MediaPage(BasePage):
             return
         item = next((i for i in self.queue if i.state == "waiting"), None)
         if item:
+            if not self.looking:
+                activate_ytdlp_wheel()              # a downloader update that arrived earlier starts being used now
             item.state = "running"
             item.info.setText("Starting download...")
             item.bar.setRange(0, 0)
             threading.Thread(target=self._worker, args=(item,), daemon=True).start()
+
+    def idle(self):
+        """No download and no link check is running (safe moment to switch to a newer downloader)."""
+        return not self.looking and not any(i.state == "running" for i in self.queue)
+
+    def _retry_item(self, item):
+        """Start a failed or cancelled download again."""
+        if item.state != "done":
+            return
+        item.cancel.clear()
+        item.state = "waiting"
+        item.info.setText("Waiting...")
+        item.bar.setRange(0, 1000)
+        item.bar.setValue(0)
+        item.bar.setVisible(True)
+        restyle(item.bar, "done", False)
+        item.retry_btn.hide()
+        item.update_btn.hide()
+        item.remove_btn.setToolTip("Cancel this download")
+        self._next()
 
     def _remove_item(self, item):
         if item.state == "running":                 # first click cancels, the worker reports back
@@ -4482,6 +5827,9 @@ class MediaPage(BasePage):
         restyle(item.bar, "done", ok)
         item.info.setText(message)
         item.open_btn.setVisible(ok)
+        item.retry_btn.setVisible(not ok)
+        item.update_btn.setVisible(not ok and bool(re.search(r"update (the )?downloader", message, re.I)))
+        item.remove_btn.setToolTip("Remove from the list")
         if title:
             item.name.setText(title)
         folder = str(item.settings["out_dir"])
@@ -4489,7 +5837,7 @@ class MediaPage(BasePage):
             self.app.record(self.KIND, title, folder, Path(path) if path else None)
         saved = path if path and Path(path).is_file() else folder
         item.open_btn.setText("Open file" if saved != folder else "Open folder")
-        self.app.toast.popup(ok, title if ok else message, saved if ok else "")
+        self.app.toast.popup(ok, title if ok else "\n".join(message.split("\n")[:2]), saved if ok else "")
         self._next()
 
     # yt-dlp hooks run in the worker thread -> only talk to the UI via self.ui
@@ -4508,11 +5856,15 @@ class MediaPage(BasePage):
                 return
             item.last_emit = now
             frac = d.get("downloaded_bytes", 0) / total
-            speed = d.get("speed")
-            speed_txt = f" at {speed / 1_048_576:.1f} MB/s" if speed else ""
+            speed, eta = d.get("speed"), d.get("eta")
+            speed_txt = f"  ·  {speed / 1_048_576:.1f} MB/s" if speed else ""
+            eta_txt = ""
+            if eta is not None:
+                eta_txt = f"  ·  about {int(eta)} sec left" if eta < 60 else f"  ·  about {int(eta // 60) + 1} min left"
+            size_txt = f"  ·  {fmt_size(d.get('downloaded_bytes', 0))} of {fmt_size(total)}"
             overall = ((idx - 1) + frac) / n if idx and n else frac
             self.ui(self._item_progress, item, overall,
-                    f"{prefix}Downloading {kind}... {frac:.0%}{speed_txt}", title)
+                    f"{prefix}Downloading {kind}... {frac:.0%}{size_txt}{speed_txt}{eta_txt}", title)
         elif d.get("status") == "finished":
             self.ui(self._item_progress, item, None, f"{prefix}Downloaded {kind} stream. Finishing...", title)
 
@@ -4525,26 +5877,45 @@ class MediaPage(BasePage):
         elif name == "ExtractAudio":
             self.ui(self._item_progress, item, None, "Converting audio with FFmpeg...")
 
-    def _build_opts(self, s: dict, item, yt) -> dict:
+    def _build_opts(self, s: dict, item, yt, cover: bool = True) -> dict:
         has_ffmpeg, h = ffmpeg_available(), s["height"]
         out_dir = s["out_dir"]
+        # a chosen video quality goes into the name, so 144p and 720p of the same video are two files
+        # and the second one is not skipped as "already downloaded"
+        tag = f" [{h}p]" if h and not s["audio"] else ""
         if s["playlist"]:
-            template = str(out_dir / "%(playlist_title)s" / "%(playlist_index)03d - %(title)s.%(ext)s")
+            template = str(out_dir / "%(playlist_title).80s" / f"%(playlist_index)03d - %(title).100s{tag}.%(ext)s")
         else:
-            template = str(out_dir / "%(title)s.%(ext)s")
+            template = str(out_dir / f"%(title).100s{tag}.%(ext)s")   # long titles (hashtags...) would break Windows paths
         opts = {
             "outtmpl": template,
+            "overwrites": bool(s["audio"]),         # audio: a new bitrate or cover replaces the old file, not skipped
+            "windowsfilenames": True,               # no characters Windows refuses in a name
+            "trim_file_name": 120,                  # and never longer than Windows allows
             "noplaylist": not s["playlist"],
             "progress_hooks": [lambda d: self._progress_hook(item, yt, d)],
             "postprocessor_hooks": [lambda d: self._postprocess_hook(item, d)],
             "quiet": True, "no_warnings": True, "retries": 3,
         }
+        if s.get("safe_mode"):                      # second try after "403 Forbidden": small pieces, another player
+            opts.update(http_chunk_size=10 * 1024 * 1024, concurrent_fragment_downloads=1, retries=10,
+                        fragment_retries=10,
+                        extractor_args={"youtube": {"player_client": ["mweb", "web_safari", "tv"]}})
+        ff = find_ffmpeg()
+        if ff:
+            # folder holding ffmpeg.exe and ffprobe.exe, so yt-dlp finds both
+            opts["ffmpeg_location"] = str(Path(ff).parent)
         if s["audio"]:
             opts["format"] = "bestaudio/best"
             post = {"key": "FFmpegExtractAudio", "preferredcodec": s["codec"]}
             if s["codec"] != "wav":
                 post["preferredquality"] = s["bitrate"]
-            opts["postprocessors"] = [post, {"key": "FFmpegMetadata", "add_metadata": True}]
+            chain = [post, {"key": "FFmpegMetadata", "add_metadata": True}]
+            if cover and s.get("cover") and s["codec"] in ("mp3", "m4a"):
+                opts["writethumbnail"] = True       # the picture goes inside the file, no separate image is kept
+                chain.insert(0, {"key": "FFmpegThumbnailsConvertor", "format": "jpg", "when": "before_dl"})
+                chain.append({"key": "EmbedThumbnail"})
+            opts["postprocessors"] = chain
         elif has_ffmpeg:
             opts["format"] = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
             opts["merge_output_format"] = "mp4"
@@ -4556,6 +5927,17 @@ class MediaPage(BasePage):
             opts["format"] = "best[vcodec!=none][acodec!=none]/best[format_id!=audio]/best"
         if h and not s["audio"]:
             opts["format_sort"] = [f"res:{h}"]      # res = short side, works for tall videos too
+        subs = s.get("subs")
+        if subs and not s["audio"]:
+            opts.update(writesubtitles=True, subtitleslangs=subs["lang"].split(","), subtitlesformat="srt/best",
+                        sleep_interval_subtitles=2)     # a short pause between subtitle requests avoids "429 Too Many Requests"
+            if subs["lang"] != "all":
+                opts["writeautomaticsub"] = True    # also take the automatic captions when there are no real ones
+            if has_ffmpeg:
+                post = opts.setdefault("postprocessors", [])
+                post.append({"key": "FFmpegSubtitlesConvertor", "format": "srt", "when": "before_dl"})
+                if subs["embed"]:
+                    post.append({"key": "FFmpegEmbedSubtitle"})
         return opts
 
     def _worker(self, item):
@@ -4569,19 +5951,73 @@ class MediaPage(BasePage):
         try:
             if item.cancel.is_set():
                 raise yt_dlp.utils.DownloadCancelled()
-            with yt_dlp.YoutubeDL(self._build_opts(s, item, yt_dlp)) as ydl:
-                info = ydl.extract_info(s["url"], download=True) or {}
+            note_cover = ""
+
+            def run(settings, cover=True):
+                with yt_dlp.YoutubeDL(self._build_opts(settings, item, yt_dlp, cover)) as ydl:
+                    return ydl.extract_info(settings["url"], download=True) or {}
+            used = s
+            try:
+                info = run(s)
+            except Exception as exc:               # noqa: BLE001
+                text = str(exc)
+                if item.cancel.is_set():
+                    raise
+                if s.get("cover") and re.search(r"thumbnail|mutagen|atomicparsley", text, re.I):
+                    # the picture could not be put in (e.g. the tool for M4A is missing): keep the audio anyway
+                    info = run(s, cover=False)
+                    note_cover = "  (cover art could not be added)"
+                elif s.get("subs") and re.search(r"subtitle", text, re.I):
+                    # the site refused the subtitles (e.g. HTTP 429 Too Many Requests): never lose the video for it
+                    used = dict(s, subs=None)
+                    info = run(used)
+                    note_cover = "  (subtitles could not be downloaded: the website is limiting requests, try again later)"
+                elif re.search(r"\b403\b|forbidden", text, re.I) and not s.get("safe_mode"):
+                    # the site refused the first try (an expired link is common): ask again, more gently
+                    self.ui(self._item_progress, item, None, "The website refused the first try. Trying another way...")
+                    used = dict(s, safe_mode=True)
+                    info = run(used)
+                else:
+                    raise
             title = info.get("title") or "media"
+            if used.get("subs") and not s["audio"] and not s["playlist"]:
+                got = info.get("requested_subtitles") or {}
+                note_cover += (f"  (subtitles saved: {', '.join(got)})" if got
+                               else "  (this video has no subtitles to download)")
             files = info.get("requested_downloads") or []
             path = files[0].get("filepath", "") if files else ""     # empty for playlists
             note = "" if (s["audio"] or has_ffmpeg) else "  (FFmpeg not found, quality may be lower)"
-            self.ui(self._item_done, item, True, f"Saved to {s['out_dir']}{note}", title, path)
+            size_line = ""
+            try:
+                if path and Path(path).is_file():
+                    size_line = f"\nFile size: {fmt_size(Path(path).stat().st_size)}"
+            except OSError:
+                pass
+            self.ui(self._item_done, item, True, f"Saved to {s['out_dir']}{size_line}{note}{note_cover}", title, path)
         except Exception as exc:                   # noqa: BLE001
             if not item.cancel.is_set():
                 log_error(f"download failed for {s['url']}", exc)
-            message = ("Download cancelled." if item.cancel.is_set()
-                       else f"Download failed: {ANSI_RE.sub('', str(exc)).strip()}\n"
-                            "If this keeps happening, update the downloader in Settings.")
+            global _last_heal
+            if (not item.cancel.is_set() and not getattr(item, "healed", False) and not self.looking
+                    and (_last_heal is None or time.monotonic() - _last_heal > 600)
+                    and re.search(r"\b403\b|forbidden|unable to extract|requested format is not available|nsig",
+                                  str(exc), re.I)):
+                # most often the downloader is out of date: get the newest one and try once more
+                item.healed = True
+                _last_heal = time.monotonic()
+                self.ui(self._item_progress, item, None, "Checking for a newer downloader and trying once more...")
+                try:
+                    fetch_latest_ytdlp()
+                except Exception:                  # noqa: BLE001
+                    pass                            # offline: nothing to update, fail normally below
+                if activate_ytdlp_wheel():
+                    return self._worker(item)
+            clean = ANSI_RE.sub('', str(exc)).strip()
+            friendly = friendly_download_error(clean)
+            message = ("Download cancelled. Click Try again to start it again, or ✕ to remove it." if item.cancel.is_set()
+                       else (f"{friendly}\nDetails: {clean[:200]}" if friendly
+                             else f"Download failed: {clean}\n"
+                                  "If this keeps happening, update the downloader in Settings."))
             self.ui(self._item_done, item, False, message, "", "")
 
 
@@ -4635,6 +6071,8 @@ class HistoryPage(BasePage):
 
     def __init__(self, app):
         super().__init__(app, "History", "Your recent conversions and downloads.")
+        self.top.addWidget(boxed(QHBoxLayout, 1, button("▶  Show me how", lambda: app.start_tour(), "quiet")))
+        self.top.addSpacing(8)
         self.search = line_edit("Search by name...")
         self.search.setClearButtonEnabled(True)
         self.limit = self.PAGE                      # how many rows are showing
@@ -4748,6 +6186,8 @@ class SettingsPage(BasePage):
 
     def __init__(self, app):
         super().__init__(app, "Settings", "Changes are saved automatically.")
+        self.top.addWidget(boxed(QHBoxLayout, 1, button("▶  Show me how", lambda: app.start_tour(), "quiet")))
+        self.top.addSpacing(8)
         self.inner.setSpacing(10)
         self.inner.addWidget(label("Saving", "bold"))
         self.folder = line_edit()
@@ -4771,20 +6211,31 @@ class SettingsPage(BasePage):
         self.inner.addWidget(stacked("ACCENT COLOR", boxed(QHBoxLayout, *dots, 1, spacing=6)))
         self.inner.addSpacing(16)
         self.inner.addWidget(label("Help", "bold"))
-        self.inner.addWidget(boxed(QHBoxLayout, button("Show the tours again", self._show_tours), 1))
+        self.tours_btn = button("Show the tours again", self._show_tours)
+        self.inner.addWidget(boxed(QHBoxLayout, self.tours_btn, 1))
         self.inner.addSpacing(16)
         self.inner.addWidget(label("About and support", "bold"))
         self.versions = label("", "muted", wrap=True)
         self.inner.addWidget(self.versions)
         self.check_btn = button("Check for app updates", self._check_app_update)
-        self.get_btn = button("Download new version", self._open_update_page, "accent")
+        self.get_btn = button("Install new version", self._install_update, "accent")
         self.get_btn.hide()
         self.new_link = ""
         self.update_btn = button("Update downloader", self._update_downloader)
+        self.auto_box = CheckBox("Keep the downloader up to date automatically (recommended)")
+        self.auto_box.setChecked(bool(self.app.store.get("auto_ytdlp", True)))
+        self.auto_box.toggled.connect(lambda on: self.app.store.set("auto_ytdlp", bool(on)))
+        self.inner.addWidget(self.auto_box)
         self.inner.addWidget(boxed(QHBoxLayout, self.check_btn, self.get_btn, self.update_btn, 1))
         self.update_note = label("", "muted", wrap=True)
         self.inner.addWidget(self.update_note)
-        self.inner.addWidget(label("If a download stops working, update the downloader first.", "muted", wrap=True))
+        self.install_bar = QProgressBar()
+        self.install_bar.setTextVisible(False)
+        self.install_bar.setRange(0, 1000)
+        self.install_bar.hide()
+        self.inner.addWidget(self.install_bar)
+        self.inner.addWidget(label("DocuHalo keeps the downloader up to date by itself. "
+                                   "Click Update downloader to check right now.", "muted", wrap=True))
         self._show_versions()
         self.sync()
 
@@ -4809,12 +6260,43 @@ class SettingsPage(BasePage):
         restyle(self.update_note, "tone", tone)
 
     def _update_downloader(self):
-        if getattr(sys, "frozen", False):           # a packaged app has no pip to run
-            return self._note("This version can't update itself. Install the newest DocuHalo instead.", "err")
         self.update_btn.setEnabled(False)
         self.update_btn.setText("Updating...")
         self._note("Checking for a newer version. This can take a minute.")
-        threading.Thread(target=self._update_worker, daemon=True).start()
+        self.app.toast.popup(True, "Checking for a newer downloader. This can take a minute.", title="Updating...")
+        threading.Thread(target=self._update_worker_file, daemon=True).start()
+
+    def _update_worker_file(self):
+        try:
+            new = fetch_latest_ytdlp()
+            self.ui(self._update_done, bool(new), "")
+        except Exception as exc:                    # noqa: BLE001
+            log_error("updating yt-dlp (file)", exc)
+            self.ui(self._update_done, False, str(exc))
+
+    def auto_update_downloader(self):
+        """Every 12 hours, quietly: keep the downloader (yt-dlp) up to date so downloads don't break."""
+        if not self.app.store.get("auto_ytdlp", True):
+            return
+        if time.time() - float(self.app.store.get("ytdlp_checked", 0) or 0) < 12 * 3600:
+            return
+        self.app.store.set("ytdlp_checked", time.time())
+        threading.Thread(target=self._auto_update_worker, daemon=True).start()
+
+    def _auto_update_worker(self):
+        try:
+            new = fetch_latest_ytdlp()
+        except Exception as exc:                    # noqa: BLE001
+            log_error("automatic downloader update", exc)
+            return
+        if new:
+            self.ui(self._auto_update_done, new)
+
+    def _auto_update_done(self, version):
+        if self.app.pages["media"].idle() and activate_ytdlp_wheel():
+            self._show_versions()
+            self.app.toast.popup(True, f"The downloader was updated to {version} automatically.", title="Up to date")
+        # otherwise it is switched on right before the next download starts
 
     def _update_worker(self):
         try:
@@ -4834,11 +6316,16 @@ class SettingsPage(BasePage):
         self.update_btn.setText("Update downloader")
         self._show_versions()
         if error:
-            self._note(f"Could not update: {error}\nCheck your internet connection and try again.", "err")
+            text, ok = f"Could not update: {error}\nCheck your internet connection and try again.", False
         elif changed:
-            self._note("Updated. Close and reopen DocuHalo to use the new version.", "ok")
+            ready = self.app.pages["media"].idle() and activate_ytdlp_wheel()
+            self._show_versions()
+            text, ok = (("Updated and ready. You can try the download again now." if ready else
+                         "Updated. It will be used for your next download."), True)
         else:
-            self._note("Already up to date.", "ok")
+            text, ok = "Already up to date.", True
+        self._note(text, "ok" if ok else "err")
+        self.app.toast.popup(ok, text, title="Downloader" if ok else "")
 
     # -- app updates: compares this version with the JSON file the programmer publishes (UPDATE_URL) --
     def _check_app_update(self, silent=False):
@@ -4885,7 +6372,8 @@ class SettingsPage(BasePage):
             return
         if version_tuple(latest) > version_tuple(APP_VERSION):
             self.new_link = link
-            self.get_btn.setText(f"Download version {latest}")
+            self.get_btn.setText(f"Install version {latest}")
+            self.get_btn.setEnabled(True)
             self.get_btn.setVisible(bool(link))
             self._note(f"A new version of DocuHalo is available: {latest} (you have {APP_VERSION})."
                        + (f"\n{notes}" if notes else ""), "ok")
@@ -4898,9 +6386,93 @@ class SettingsPage(BasePage):
                 self._note("DocuHalo is up to date.", "ok")
 
     def _open_update_page(self):
+        """Fallback: open the download link in the browser."""
         if is_valid_url(self.new_link):
             import webbrowser
             webbrowser.open(self.new_link)
+
+    # -- one-click install: download the DocuHalo installer and run it silently; it closes this copy,
+    #    replaces the files and starts the new version --
+    def _install_update(self):
+        if not is_valid_url(self.new_link):
+            return
+        if sys.platform != "win32" or not getattr(sys, "frozen", False):     # running from source
+            self._note("DocuHalo can only install itself from the .exe, so the download page was opened.")
+            self._open_update_page()
+            return
+        self.get_btn.setEnabled(False)
+        self.check_btn.setEnabled(False)
+        self.install_bar.setRange(0, 1000)
+        self.install_bar.setValue(0)
+        self.install_bar.show()
+        self._note("Downloading the new version...")
+        threading.Thread(target=self._install_worker, args=(self.new_link,), daemon=True).start()
+
+    def _install_worker(self, link):
+        try:
+            import urllib.request
+            folder = Path(tempfile.gettempdir()) / "DocuHalo_update"
+            folder.mkdir(parents=True, exist_ok=True)
+            setup = folder / "DocuHalo-Setup.exe"
+            part = folder / "DocuHalo-Setup.exe.part"
+            req = urllib.request.Request(link, headers={"User-Agent": "Mozilla/5.0"})
+            done, last = 0, 0.0
+            with urllib.request.urlopen(req, timeout=30) as resp, open(part, "wb") as out:     # noqa: S310
+                total = int(resp.headers.get("Content-Length") or 0)
+                while True:
+                    chunk = resp.read(1 << 20)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    done += len(chunk)
+                    if time.time() - last > 0.15:
+                        last = time.time()
+                        self.ui(self._install_progress, done, total)
+            with open(part, "rb") as check:
+                head = check.read(2)
+            if (total and done != total) or done < (5 << 20) or head != b"MZ":
+                raise RuntimeError("The download was incomplete or is not a program file.")
+            os.replace(part, setup)
+            self._run_installer(setup)
+            self.ui(self._install_progress, done, done)
+            self.ui(self._install_restart)
+        except Exception as exc:                    # noqa: BLE001
+            log_error("installing the app update", exc)
+            self.ui(self._install_failed, str(exc))
+
+    def _install_progress(self, done, total):
+        if total:
+            self.install_bar.setValue(int(done * 1000 / total))
+            self._note(f"Downloading the new version... {done >> 20} MB of {total >> 20} MB")
+        else:
+            self.install_bar.setRange(0, 0)
+            self._note(f"Downloading the new version... {done >> 20} MB")
+
+    @staticmethod
+    def _run_installer(setup):
+        """Start the installer on its own. It closes DocuHalo, swaps in the new files and reopens the app."""
+        # the new copy must not inherit this one's PyInstaller settings, or it would try to reuse our temp folder
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("_PYI", "_MEIPASS2"))}
+        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+        flags = 0x00000008 | 0x00000200             # detached, own process group (survives this app closing)
+        subprocess.Popen([str(setup), "/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
+                          "/CLOSEAPPLICATIONS"],
+                         env=env, creationflags=flags, close_fds=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def _install_restart(self):
+        self._note("Installing... DocuHalo will close and reopen by itself.", "ok")
+        QTimer.singleShot(800, QApplication.quit)
+        QTimer.singleShot(5000, lambda: os._exit(0))        # in case something keeps the app open
+
+    def _install_failed(self, error):
+        self.install_bar.hide()
+        self.install_bar.setRange(0, 1000)
+        self.get_btn.setEnabled(True)
+        self.check_btn.setEnabled(True)
+        self._note(f"The update could not be installed: {error}\nYou can try again, or download it by hand "
+                   "from the page that was just opened.", "err")
+        self._open_update_page()
 
     def _show_tours(self):
         self.app.store.set("tours_seen", [])
@@ -4940,20 +6512,30 @@ TUTORIALS = {
                 "150 dpi is good for most uses. Use 300 dpi for printing."),
     "pdf2txt": (["Add PDFs, photos or screenshots.", "Check the save folder.", "Click Extract text."],
                 "Images and scanned pages need Tesseract installed."),
-    "office2pdf": (["Add Word, Excel, PowerPoint or text files.", "Check the save folder.", "Click Convert to PDF."],
-                   "Needs LibreOffice or Microsoft Word installed."),
+    "office2pdf": (["Add Word, Excel, PowerPoint or text files.", "Check the save folder.",
+                    "Tick Add page numbers if you want the PDF numbered. Choose the look and the position, "
+                    "and tick Don't number the first page if it is a cover.", "Click Convert to PDF."],
+                   "Needs LibreOffice or Microsoft Word installed. If it is missing, click Install LibreOffice."),
     "img2pdf": (["Add your images.", "Use the arrows to put them in page order.",
-                 "Choose the page size and file name.", "Click Create PDF."], ""),
-    "watermark": (["Add your PDF files.", "Choose a logo, type watermark text, or tick page numbers.",
-                   "Use the options, or click Place on page to drag, resize and fade them by hand.",
-                   "Click Apply to PDF."], "In Place on page, drag a corner to resize. Opacity sets how see-through it is."),
+                 "Choose the page size and file name.",
+                 "Tick Add page numbers if you want the pages numbered.", "Click Create PDF."], ""),
+    "watermark": (["Add your PDF files.",
+                   "Pick at least one: a logo, text, page numbers, a header or a footer.",
+                   "Logo: click a dot on the little page to choose where it goes, then pick a size. "
+                   "Text: type the wording and choose how strong it looks.",
+                   "Want full control? Click Place on page to drag, resize and fade it by hand.",
+                   "Page numbers: pick the style and the spot. Tick Don't number the first page for a cover.",
+                   "Click Apply to PDF."],
+                  "In Place on page, drag a corner to resize. Opacity sets how see-through it is. "
+                  "A header or footer text still shows on the first page."),
     "sign": (["Choose a PDF, then click Open signing window.",
               "Draw your signature, or click Image to use a picture.",
               "Click the page where it goes. Drag it to move it, or drag a corner to resize it.",
               "Click Save signed PDF."],
              "Use Place on to sign several pages at once. Your last signature is remembered."),
     "merge": (["Add at least two PDFs.", "Use the arrows to set the order.",
-               "Type the output file name.", "Click Merge PDFs."], ""),
+               "Type the output file name.",
+               "Tick Add page numbers to number the whole merged PDF from 1.", "Click Merge PDFs."], ""),
     "split": (["Choose a PDF.", "Type the pages you want, such as 1-3, 5, 8- (empty means all).",
                "Tick the box if you want one file per page.", "Click Split PDF."], ""),
     "imgtools": (["Add your pictures.", "Choose a size, a format and the quality.", "Click Convert images."],
@@ -4961,7 +6543,7 @@ TUTORIALS = {
                  "An SVG you add becomes a PNG unless you pick another format."),
     "mediaconv": (["Add your audio or video files.", "Choose MP3, M4A or MP4.",
                    "To cut a clip, type a start and end such as 0:30 and 1:45.", "Click Convert."],
-                  "Needs FFmpeg installed. Converting long videos takes a while, and you can cancel."),
+                  "The first time, DocuHalo downloads the converter it needs (about 110 MB, once). Long videos take a while, and you can cancel."),
     "compress": (["Add your PDF files.", "Pick a compression level.", "Click Compress PDF."],
                  "Higher levels make smaller files but lower image quality."),
     "organize": (["Choose a PDF, then click Open page organizer.",
@@ -4970,9 +6552,14 @@ TUTORIALS = {
                 "Keep the password safe. You need it to open the file."),
     "unlock": (["Choose a PDF.", "Type its current password.", "Click Unlock PDF."],
                "You need to know the password."),
-    "media": (["Open the Media Downloader tab.", "Paste one or more links.",
-               "Choose video or audio, and the quality.", "Choose the save folder, then start the download."],
-              "Audio downloads need FFmpeg. Only download content you're allowed to."),
+    "media": (["Open the Media Downloader tab.",
+               "Paste one or more links. Or copy a link anywhere and click Add link when DocuHalo offers it.",
+               "Choose video or audio, and the quality.",
+               "Audio: leave Add cover art ticked to put the picture, title and artist inside the file.",
+               "Video: if the video has subtitles, a Download subtitles option appears. Pick a language, and choose a separate .srt file or subtitles inside the video.",
+               "Choose the save folder, then start the download."],
+              "Cover art works for MP3 and M4A, not WAV. The first download also gets a small helper by itself (once). "
+              "Only download content you're allowed to."),
 }
 
 
@@ -4982,7 +6569,7 @@ class TutorialDialog(Dialog):
     def __init__(self, parent, start):
         super().__init__(parent)
         self.setWindowTitle("How to use DocuHalo")
-        self.resize(720, 500)
+        self.resize(780, 640)
         self.keys = list(TUTORIALS)
         self.topics = QListWidget()
         self.topics.addItems([TOOL_BY_KEY[k]["title"] if k in TOOL_BY_KEY else "Media Downloader"
@@ -4991,15 +6578,16 @@ class TutorialDialog(Dialog):
         self.heading = label("", "title", wrap=True)
         self.steps = label("", wrap=True)
         self.tip = label("", "muted", wrap=True)
-        self.back_btn = button("← Previous", lambda: self._go(-1))
-        self.next_btn = button("Next →", lambda: self._go(1))
+        self.back_btn = nav_button("‹", "Previous topic", lambda: self._go(-1))
+        self.next_btn = nav_button("›", "Next topic", lambda: self._go(1))
+        self.count = label("", "muted")
         page = boxed(QVBoxLayout, self.heading, self.steps, self.tip, 1, spacing=16,
                      margins=(16, 4, 8, 4))
         body = boxed(QHBoxLayout, self.topics, page)
         body.layout().setStretch(1, 1)
         lay = QVBoxLayout(self)
         lay.addWidget(body, 1)
-        lay.addWidget(boxed(QHBoxLayout, self.back_btn, self.next_btn, 1,
+        lay.addWidget(boxed(QHBoxLayout, pager(self.back_btn, self.count, self.next_btn), 1,
                             button("Replay tour", self._replay),
                             button("Close", self.accept, "accent")))
         self.topics.currentRowChanged.connect(self._show)
@@ -5013,13 +6601,30 @@ class TutorialDialog(Dialog):
     def _go(self, step):
         self.topics.setCurrentRow(self.topics.currentRow() + step)
 
+    NO_NAME_BOX = ("merge", "img2pdf", "pdf2img", "sign", "organize", "media")      # they name the file another way
+    MAKES_PDF = ("office2pdf", "img2pdf", "merge", "watermark", "sign", "compress", "organize", "protect",
+                 "unlock", "split")
+
     def _show(self, row):
-        steps, tip = TUTORIALS[self.keys[row]]
+        key = self.keys[row]
+        steps, tip = tutorial_steps(key)
+        self.count.setText(f"{row + 1} of {len(self.keys)}")
         self.heading.setText(self.topics.item(row).text())
         self.steps.setText("\n\n".join(f"{n}.  {text}" for n, text in enumerate(steps, 1)))
         self.tip.setText(f"Tip: {tip}" if tip else "")
         self.back_btn.setEnabled(row > 0)
         self.next_btn.setEnabled(row < len(self.keys) - 1)
+
+
+def tutorial_steps(key):
+    """The numbered steps for one tool (shared by the How to use window and the card on each tool page)."""
+    steps, tip = TUTORIALS[key]
+    steps = list(steps)
+    if key not in TutorialDialog.NO_NAME_BOX:
+        steps.insert(len(steps) - 1, "With one file added, you can type a new name in the FILE NAME box.")
+    if key in TutorialDialog.MAKES_PDF:
+        steps.append("When it is done, click Print to preview the pages and print the PDF.")
+    return steps, tip
 
 
 TAB_INFO = {
@@ -5055,9 +6660,9 @@ class Backdrop(QWidget):
 class Tour(QWidget):
     """First-visit guide for each tab: dims the window and lights up one part at a time."""
 
-    def __init__(self, window):
+    def __init__(self, window, tool=None):
         super().__init__(window)
-        self.window_, self.index, self.hole = window, 0, QRect()
+        self.window_, self.index, self.hole, self.tool_key = window, 0, QRect(), tool
         self.key = window.current
         self.page = window.pages[self.key]
         self.setStyleSheet(STYLE)
@@ -5077,7 +6682,16 @@ class Tour(QWidget):
         lay.addWidget(boxed(QHBoxLayout, button("Skip", self.finish), 1, self.back_btn, self.next_btn))
         about = (lambda: [window.tabs[self.key]], TAB_INFO[self.key])     # first: what is this tab?
         last = (lambda: [window.help_btn], "Need help later? Click How to use.")
-        self.steps = [about, *self._steps(self.key, self.page), last]
+        if self.key in ("docs", "media"):           # show options that normally wait for a file or a link
+            self.page.tour_preview = (tool.split("-")[1] if tool and tool.startswith("media-")
+                                      else "all" if self.key == "media" else True)
+            self.page.refresh_ready()
+        if tool and self.key == "docs":             # a tour of one document tool
+            self.steps = [*self.page.tool_tour(tool), last]
+        elif tool:                                  # a tour of Video or Audio only
+            self.steps = [*self.page.tour_steps(tool == "media-audio"), last]
+        else:
+            self.steps = [about, *self._steps(self.key, self.page), last]
         self.setGeometry(window.rect())
         self.show()
         self.raise_()
@@ -5092,7 +6706,13 @@ class Tour(QWidget):
         if key == "media":
             return [
                 (block(page.url_edit), "Paste your video or playlist link here, or click Paste."),
+                (lambda: [page.watch_check],
+                 "Copy a link anywhere and DocuHalo offers to add it. Untick this if you don't want that."),
                 (block(page.mode), "Choose video or audio only."),
+                (lambda: [page.afmt_stack, page.abit_stack],
+                 "Audio only: choose the format and the quality here."),
+                (lambda: [page.cover_check], "Audio: put the cover picture, title and artist inside the file."),
+                (lambda: [page.subs_row], "Video: when the video has subtitles, tick here to download them and choose the language."),
                 (block(page.out_edit), "Your download is saved in this folder."),
                 (lambda: [page.primary_btn], "Click Download. It turns on after you add a valid link."),
             ]
@@ -5111,16 +6731,31 @@ class Tour(QWidget):
                 (lambda: [page.theme.parentWidget()], "Pick Light, Dark or Follow Windows."),
                 (lambda: [next(iter(page.swatches.values())).parentWidget().parentWidget()],
                  "Pick the color of the buttons and highlights."),
+                (lambda: [page.tours_btn], "Click here any time to see the guides again."),
+                (lambda: [page.versions], "This shows your DocuHalo version and the downloader version."),
+                (lambda: [page.check_btn], "Check for app updates. If there is a new version, a Download button appears."),
+                (lambda: [page.auto_box], "Leave this on: DocuHalo updates the downloader by itself, so downloads keep working."),
+                (lambda: [page.update_btn], "Click here to check for a newer downloader right now."),
             ]
         return [
             (lambda: list(page.tiles.values()), "Pick what you want to do."),
             (lambda: [page.multi_box if page.tool.get("multi") else page.single_box],
              "Add your file here: use the button or box, drag a file in, or press Ctrl+V."),
+            (lambda: [page.opts.get(page.tool["key"])],
+             "More choices for this tool appear here, such as page numbers or quality."),
             (block(page.out_edit), "Your finished file is saved in this folder."),
+            (lambda: [page.name_block], "Want a different file name? Change it here. Leave it to keep the original."),
             (lambda: [page.primary_btn], "Click this to start."),
         ]
 
+    def _targets(self, index):
+        """The parts of the window a step lights up that are on screen right now."""
+        return [w for w in self.steps[index][0]() if w is not None and w.isVisible()]
+
     def _go(self, index):
+        step = 1 if index >= self.index else -1
+        while 0 <= index < len(self.steps) and not self._targets(index):
+            index += step                           # e.g. the file name box only shows once a file is added
         if index >= len(self.steps):
             return self.finish()
         self.index = max(0, index)
@@ -5129,7 +6764,7 @@ class Tour(QWidget):
         self.text.setText(text)
         self.back_btn.setVisible(self.index > 0)
         self.next_btn.setText("Done" if self.index == len(self.steps) - 1 else "Next")
-        targets = widgets()
+        targets = self._targets(self.index)
         if self.index == 0:
             self.page.verticalScrollBar().setValue(0)
         elif self.page.widget() is not None and self.page.widget().isAncestorOf(targets[0]):
@@ -5139,7 +6774,7 @@ class Tour(QWidget):
     def place(self):
         """Move the light and the note to the current target."""
         hole = QRect()
-        for w in self.steps[self.index][0]():
+        for w in self._targets(self.index):
             hole = hole.united(QRect(w.mapTo(self.window_, QPoint(0, 0)), w.size()))
         self.hole = hole.adjusted(-8, -8, 8, 8)
         height = self.bubble.layout().totalHeightForWidth(340)
@@ -5170,8 +6805,12 @@ class Tour(QWidget):
             self.finish()
 
     def finish(self):
-        seen = self.window_.store.get("tours_seen", [])
-        self.window_.store.set("tours_seen", sorted({*seen, self.key}))
+        if self.key in ("docs", "media"):
+            self.page.tour_preview = False
+            self.page.refresh_ready()
+        if not self.tool_key or self.tool_key.startswith("media-"):
+            seen = self.window_.store.get("tours_seen", [])
+            self.window_.store.set("tours_seen", sorted({*seen, self.tool_key or self.key}))
         self.window_.tour = None
         self.page.verticalScrollBar().setValue(0)
         self.hide()
@@ -5242,6 +6881,7 @@ class App(QMainWindow):
         if hasattr(hints, "colorSchemeChanged"):
             hints.colorSchemeChanged.connect(lambda _s: self._windows_theme_changed())
         QTimer.singleShot(4000, self.pages["settings"].auto_check)
+        QTimer.singleShot(9000, self.pages["settings"].auto_update_downloader)
 
     def _paint_logo(self):
         """Header logo, window and taskbar icon all follow the accent color."""
@@ -5255,9 +6895,13 @@ class App(QMainWindow):
         start = "media" if self.current == "media" else self.pages["docs"].tool["key"]
         TutorialDialog(self, start).exec()
 
-    def start_tour(self):
+    def start_tour(self, tool=None):
+        if tool and tool.startswith("media-"):
+            self.show_page("media")
+        elif tool:                                  # a tour of one document tool runs on the Documents tab
+            self.show_page("docs")
         if self.tour is None:
-            self.tour = Tour(self)
+            self.tour = Tour(self, tool)
 
     def maybe_tour(self):
         """Start the current tab's tour the first time that tab is opened."""
@@ -5385,4 +7029,4 @@ if __name__ == "__main__":
     qt.setStyle("Fusion")
     window = App()
     window.show()
-    sys.exit(qt.exec()) 
+    sys.exit(qt.exec())
