@@ -1,5 +1,5 @@
 {
-  "version": "0.9.3",
-  "url": "https://github.com/Jaycute21/converter/releases/download/v0.9.3/DocuHalo-Setup.exe",
-  "notes": "DocuHalo now updates itself with one click."
+  "version": "0.9.4",
+  "url": "https://github.com/Jaycute21/converter/releases/download/v0.9.4/DocuHalo-Setup.exe",
+  "notes": "Fixes AV1 video playback and sets up the document converter by itself."
 }
